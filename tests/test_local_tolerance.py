@@ -97,6 +97,28 @@ def test_projection_ignores_deleted_vertices_and_keeps_live_ids(fine_cube):
     assert np.allclose(list(mesh.points[mm.VertId(int(ids[0]))]), [.5, .5, 1+Q*1.1])
 
 
+def test_native_qem_on_a_closed_model_with_one_thin_tip(tmp_path, fine_cube):
+    vertices = mn.getNumpyVerts(fine_cube).copy()
+    xy = vertices[:, :2] - .5
+    tip = int(np.argmin(np.linalg.norm(vertices-[.5, .5, 1], axis=1)))
+    ring = (vertices[:, 2] == 1) & (np.linalg.norm(xy, axis=1) < .048)
+    vertices[ring, :2] = .5 + .005*xy[ring]
+    vertices[tip, 2] += 1.1*Q
+    source = tmp_path/'thin-tip.stl'
+    mm.saveMesh(mn.meshFromFacesVerts(mn.getNumpyFaces(fine_cube.topology), vertices), source)
+    settings = engine.Settings(Q, simplify_curved=True, collapse_coplanar=True, weld_close_vertices=True,
+                               remove_small_shells=True, restore_sharp_edges=False, disable_cuda=True)
+    result = engine.run(source, settings=settings, work_dir=tmp_path/'work',
+                        array_output=(tmp_path/'verts.npy', tmp_path/'faces.npy'))
+    assert engine.valid(result['after']) and result['after']['triangles'] < 100
+    simplification = result['simplification']
+    assert simplification['accepted'] and simplification['search_stop'] == 'isolated_deviation_reached'
+    assert len(simplification['attempts']) == 1
+    audit = result['source_deviation']['local_allowance']
+    assert audit['accepted'] and audit['directions']['source_to_result']['vertices_over_nominal'] == 1
+    assert audit['max_deviation_mm'] == pytest.approx(1.1*Q, abs=5e-7)
+
+
 def test_caps_obvious_failure_only_and_skips_clean_direction_in_local_audit(fine_cube, monkeypatch):
     far = raised(fine_cube, [(.5, .5)], Q*1.5)
     flat = cube()

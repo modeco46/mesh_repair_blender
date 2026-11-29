@@ -49,7 +49,8 @@ def test_large_streamed_grid_is_not_rejected_by_dense_cell_count(monkeypatch):
     estimate = report['voxel_estimate']
     assert estimate['cells'] > 6e9 and estimate['storage'] == 'streamed_layers'
     assert estimate['probe_cells'] < 4_100_000
-    assert len(calls) == 2 and all(efficient and fwn is None for _, efficient, fwn in calls)
+    assert len(report['closed_band_selection']['probes']) == 2
+    assert len(calls) == 3 and all(efficient and fwn is None for _, efficient, fwn in calls)
     assert calls[-1][0] == pytest.approx(.01)  # Never silently increase the requested step.
     assert valid(diagnostics(result, mm))
 

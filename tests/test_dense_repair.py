@@ -199,3 +199,74 @@ def test_many_existing_intersections_use_safe_caps_once(tmp_path, monkeypatch):
     assert calls == [False]
     assert report['prepared']['self_intersecting_faces'] > 1
     assert valid(report['after'])
+
+
+@pytest.mark.parametrize('strict', [False, True])
+def test_large_near_budget_candidate_uses_requested_q_and_requires_strict_proof(monkeypatch, strict):
+    original, seed = cube(.1), cube()
+    monkeypatch.setattr(engine, 'DENSE_MESH_FACES', 10)
+    monkeypatch.setattr(engine, 'OUTPUT_FACE_BUDGET', 100)
+    monkeypatch.setattr(reduction, 'propose_reduction', lambda *args, **kw: (mm.Mesh(seed), [{}]))
+    deviations = iter((.00651741, .00489998))
+    monkeypatch.setattr(reduction, 'measured_distance', lambda *a: next(deviations))
+    monkeypatch.setattr(reduction, 'verify_surface_bound', lambda *a, **kw: {'verified': False})
+    report = {'after': diagnostics(original, mm), 'steps': [], 'warnings': [], 'acceleration': {}}
+    result = engine.simplify_attempts(original, None, mm, Settings(.005, simplify_curved=True, strict_tolerance=strict),
+                                      Progress(lambda _: None), report, lambda _: None, None)
+    assert (result is original) == strict
+    assert report['simplification']['accepted'] != strict
+    if not strict:
+        assert report['simplification']['accepted_attempt'] == 2
+        assert report['simplification']['verification']['max_deviation_mm'] == .00489998
+
+
+def test_bounded_hotspot_retry_on_original_geometry(monkeypatch):
+    original, seed = cube(.1), cube()
+    monkeypatch.setattr(engine, 'DENSE_MESH_FACES', 10)
+    monkeypatch.setattr(engine, 'OUTPUT_FACE_BUDGET', 100)
+    deviations = iter((.013, .0053, .0045))
+    monkeypatch.setattr(reduction, 'measured_distance', lambda *a: next(deviations))
+    monkeypatch.setattr(reduction, 'deviation_hotspots', lambda *a: [[0., 0., 0.]])
+    options = []
+
+    def propose(base, *args, **kw):
+        assert base is original
+        options.append(kw)
+        return mm.Mesh(seed), [{}]
+
+    monkeypatch.setattr(reduction, 'propose_reduction', propose)
+    report = {'after': diagnostics(original, mm), 'steps': [], 'warnings': []}
+    out = engine.simplify_attempts(original, None, mm, Settings(.005, simplify_curved=True),
+                                   Progress(lambda _: None), report, lambda _: None, None)
+    assert out is not original and options[-1]['frozen_points'] == [[0., 0., 0.]]
+    assert report['simplification']['search_stop'] == 'accepted_protected_seed'
+
+
+def test_dense_size_guard_on_blender_and_stl_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, 'OUTPUT_FACE_BUDGET', 11)
+    report = {'warnings': [], 'before': {'triangles': 8}, 'settings': {'simplify_curved': True},
+              'algorithm': 'sparse_openvdb_winding'}
+    with pytest.raises(RuntimeError, match='компактный'):
+        engine.check_output_size(cube(), report, lambda _: None)
+    path = tmp_path/'raw.stl'
+    with pytest.raises(RuntimeError, match='компактный'):
+        engine._export_stl(cube(), path, mm, Progress(lambda _: None), report, lambda _: None, [])
+    assert not path.exists()
+    report['settings']['simplify_curved'] = False
+    engine.check_output_size(cube(), report, lambda _: None)
+    assert len(report['warnings']) == 1
+
+
+def test_hotspots_are_located_and_protected_after_packing():
+    original = cube(.15)
+    candidate = mm.Mesh(original)
+    point = mm.VertId(0)
+    candidate.points[point] += mm.Vector3f(-.015, -.015, -.015)
+    candidate.invalidateCaches()
+    points = reduction.deviation_hotspots(original, candidate, mm, .005, {'cuda_disabled': True})
+    assert 0 < len(points) <= 64
+    result, _ = reduction.propose_reduction(original, mm, Settings(.005, simplify_curved=True), Progress(lambda _: None),
+                                            single_pass=True, endpoint_only=True, frozen_points=points)
+    at = mm.findProjection(original.points[point], mm.MeshPart(result))
+    assert at.distSq < 1e-14
+    assert valid(diagnostics(result, mm))

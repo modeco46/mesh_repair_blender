@@ -151,3 +151,41 @@ def test_prefetch_produces_the_same_surface_and_joins_worker(fail):
         assert diagnostics(output, mm) == diagnostics(reference, mm)
         assert mm.findMaxDistanceSq(mm.MeshPart(output), mm.MeshPart(reference)) < 1e-12
     assert len(threads) == 1 and not next(iter(threads)).is_alive()
+
+
+@pytest.mark.parametrize('wrong_volume', [False, True])
+def test_large_closed_gpu_band_uses_matched_probes_and_rechecks_fine_mesh(monkeypatch, wrong_volume):
+    from types import SimpleNamespace
+    from mesh_repair_blender.core import winding
+    import time
+    mesh = mm.makeUVSphere(.67, 29, 23)
+    q = .038
+    monkeypatch.setattr(engine, 'OUTPUT_FACE_BUDGET', 100)
+    monkeypatch.setattr(engine, 'TIMING_PROBE_MIN_CELLS', 1)
+    monkeypatch.setattr(engine, 'DENSE_WINDING_VOXEL_LIMIT', 1)
+    monkeypatch.setattr(engine, 'cuda_module', lambda: SimpleNamespace(FastWindingNumber=mm.FastWindingNumber))
+    native = mm.mcOffsetMesh
+    offset = 0.
+    # Deterministic timing for routing only. Both surfaces use real SDK geometry.
+    def cpu(part, zero, params):
+        nonlocal offset
+        offset += 100
+        return native(part, zero, params)
+    monkeypatch.setattr(engine, 'time', SimpleNamespace(monotonic=lambda: time.monotonic()+offset))
+    monkeypatch.setattr(mm, 'mcOffsetMesh', cpu)
+    slabs = winding.winding_slabs
+
+    def device(part, sdk, kernel, params, completed, **kwargs):
+        assert not params.closeHolesInHoleWindingNumber
+        if wrong_volume and params.voxelSize == pytest.approx(q):
+            return mm.makeCube(mm.Vector3f.diagonal(.12))
+        return slabs(part, sdk, kernel, params, completed, **kwargs)
+
+    monkeypatch.setattr(winding, 'winding_slabs', device)
+    report = {'warnings': []}
+    out = engine.sparse_repair(mesh, mm, Settings(q, restore_sharp_edges=False),
+                               Progress(lambda _: None), report, lambda _: None)
+    route = report['closed_band_selection']
+    assert route['selected'] == 'cuda' and all(p['probe_matched'] for p in route['probes']), route
+    assert ('fine_fallback' in route) == wrong_volume
+    assert valid(diagnostics(out, mm)) and abs(out.volume()-mesh.volume()) < .015

@@ -12,6 +12,33 @@ import numpy as np
 from .compute import Projector, component_ids, cpu_count
 
 
+def deviation_hotspots(reference, candidate, mm, tolerance, acceleration=None):
+    """Locate isolated deviations in both directions without copying a dense mesh."""
+    from meshlib import mrmeshnumpy as mn
+    locations = []
+    for source, target in ((candidate, reference), (reference, candidate)):
+        points = source.points.vec_
+        n = len(points)
+        if source.topology.numValidVerts() != n or points.element_type_byte_size != 12 or not points.data_pointer():
+            return []
+        coords = np.ctypeslib.as_array((ctypes.c_float*(3*n)).from_address(points.data_pointer())).reshape(n, 3)
+        projector = Projector(target, mm, acceleration)
+        for start in range(0, n, 131072):
+            block = coords[start:start+131072]
+            projections = mm.std_vector_MeshProjectionResult()
+            projector.findProjections(projections, mn.fromNumpyArray(block.astype(np.float32)), None, None,
+                                      float(np.finfo(np.float32).max), 0.)
+            ids, squared = projection_arrays(projections, mm)
+            if len(ids) != len(block) or (ids < 0).any() or not np.isfinite(squared).all():
+                return []
+            offenders = block[squared > tolerance*tolerance]
+            if len(locations)+len(offenders) > 64:
+                return []
+            locations.extend(offenders.tolist())
+        del projector
+    return locations
+
+
 def prepare_reduction(mesh, mm, *, components=None):
     """Cache immutable topology groups once for the complete tolerance search."""
     from meshlib import mrmeshnumpy as mn
@@ -43,7 +70,7 @@ def prepare_reduction(mesh, mm, *, components=None):
 
 
 def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve_planar_corners=False,
-                      checkpoint=None, prepared=None, endpoint_only=False, single_pass=False):
+                      checkpoint=None, prepared=None, endpoint_only=False, single_pass=False, frozen_points=None):
     from meshlib import mrmeshnumpy as mn
     prepared = prepare_reduction(mesh, mm) if prepared is None else prepared
     if prepared['candidate'] is None:
@@ -75,6 +102,18 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         params.touchBdVerts = False
         params.touchNearBdEdges = True
         params.bdVerts = candidate.topology.findBdVerts()
+        if frozen_points:
+            # Locate on the re-packed reference; face and vertex IDs before
+            # packOptimally are not transferable to the decimator.
+            frozen = mm.FaceBitSet()
+            part = mm.MeshPart(candidate)
+            for point in frozen_points:
+                hit = mm.findProjection(mm.Vector3f(*point), part)
+                frozen.autoResizeSet(hit.proj.face)
+            mm.expand(candidate.topology, frozen, 2)
+            editable = candidate.topology.getValidFaces()-frozen
+            params.region = editable
+            params.bdVerts |= mm.getIncidentVerts(candidate.topology, frozen)
         if kind == 'coplanar':
             creases = mm.findCreaseEdges(candidate.topology, candidate.points,
                                         max(math.radians(angle), 1e-7))

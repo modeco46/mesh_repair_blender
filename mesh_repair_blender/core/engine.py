@@ -14,6 +14,7 @@ DENSE_WINDING_VOXEL_LIMIT = 64_000_000
 TIMING_PROBE_MIN_CELLS = 30_000_000
 DENSE_MESH_FACES = 1_000_000
 MAX_SIMPLIFICATION_VOLUME_CHANGE = .02
+OUTPUT_FACE_BUDGET = 5_000_000
 
 
 @dataclass(frozen=True)
@@ -417,6 +418,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     # distinguish the resulting folded surface after the fixed-rim cap closes it.
     folded_rims = closed and any(h.get('method') == 'fixed_rim_triangulation'
                                  for h in report.get('hole_filling', {}).get('details', []))
+    giant_closed = closed and not folded_rims and not settings.restore_sharp_edges and estimate > OUTPUT_FACE_BUDGET
     if (dense_surface and not folded_rims and not settings.restore_sharp_edges and closed and
             mm.MeshComponents.getNumComponents(mm.MeshPart(mesh)) == 1):
         checked = report.get('after_hole_filling', {})
@@ -425,7 +427,32 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
             count = checked.get('self_intersecting_faces')
             crossing = count > 0 if count is not None else mm.findSelfCollidingTriangles(
                 mm.MeshPart(mesh), outCollidingPairs=None)
-        if crossing:
+        attempt_direct = crossing
+        if crossing and giant_closed:
+            factor = max(2, math.ceil(math.sqrt(estimate/200_000)))
+            probe_q = settings.quality_mm*factor
+            params = mm.OffsetParameters()
+            params.voxelSize, params.signDetectionMode = probe_q, mm.SignDetectionMode.OpenVDB
+            probe_info = report['closed_level_set_probe'] = {'step_mm': probe_q}
+            tracker.update(40, 'Проба топологии OpenVDB')
+            started_probe = time.monotonic()
+            try:
+                coarse = mm.doubleOffsetMesh(mm.MeshPart(mesh), .35*probe_q, -.35*probe_q, params)
+                candidate = topology_info(coarse, mm)
+                del coarse
+                original = {'components': 1, 'vertices': mesh.topology.numValidVerts(),
+                            'triangles': mesh.topology.numValidFaces()}
+                attempt_direct = (candidate['closed'] and candidate['topology_valid'] and
+                                  same_closed_surface_topology(original, candidate))
+                probe_info['surface'] = candidate
+            except (RuntimeError, MemoryError) as exc:
+                attempt_direct = False
+                probe_info['error'] = str(exc)
+            probe_info.update(run_fine=attempt_direct, elapsed_seconds=time.monotonic()-started_probe)
+            if not attempt_direct:
+                emit('Контрольная проба OpenVDB отклонена. Переход к winding с выбранным шагом.')
+            tracker.checkpoint({'closed_level_set_probe': probe_info})
+        if attempt_direct:
             direct = try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
             if direct is not None:
                 return direct
@@ -450,9 +477,11 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         report['boundary_band'] = band_info
         band_info['probe_matched'] = False
 
+    closed_gpu = False
+
     def reconstruct(sharpen, step, probe=False, stage=None, span=None, winding_beta=2.0, deadline=None,
                     boxes=None, reference_probe=False, scan=False, probe_signs=None):
-        nonlocal winding, cuda, cpu_winding
+        nonlocal winding, cuda, cpu_winding, closed_gpu
         params = mm.GeneralOffsetParameters() if sharpen else mm.OffsetParameters()
         params.voxelSize = step
         params.signDetectionMode = mm.SignDetectionMode.HoleWindingRule
@@ -468,13 +497,13 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         # The native CPU FunctionVolume can evaluate the sign only in a thin
         # surface band of a closed mesh. The CUDA full-field call visits the box.
         narrow_band = streaming and not sharpen and closed
-        if not narrow_band and cuda is not None and winding is None:
+        if (not narrow_band or closed_gpu) and cuda is not None and winding is None:
             try:
                 winding = cuda.FastWindingNumber(mesh)
             except (RuntimeError, MemoryError) as exc:
                 report['warnings'].append(f'CUDA недоступна, используется CPU: {exc}')
                 cuda = None
-        params.fwn = None if narrow_band else winding
+        params.fwn = None if narrow_band and not closed_gpu else winding
         params.memoryEfficient = True
         params.closeHolesInHoleWindingNumber = not narrow_band
         callback = tracker.callback(start, end, stage+(' (по слоям)' if streaming else ''))
@@ -491,11 +520,13 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         report['compute_device'] = device
         item = {'probe': probe, 'sharpening': sharpen, 'voxel_size_mm': step, 'compute_device': device,
                 'timing': timing, 'backend': backend, 'streaming': streaming,
-                'grid_cells': grid_cells, 'cpu_closed_surface_band': narrow_band, 'winding_beta': winding_beta}
+                'grid_cells': grid_cells, 'cpu_closed_surface_band': narrow_band and params.fwn is None, 'winding_beta': winding_beta}
         if scan:
             item['field_evaluation'] = 'oriented_scan_with_full_hole_boxes'
         elif boxes is not None:
             item['field_evaluation'] = 'surface_band_with_full_hole_boxes'
+        elif narrow_band and params.fwn is not None:
+            item['field_evaluation'] = 'closed_cuda_surface_band'
         elif slabbed:
             item['field_evaluation'] = 'bounded_cuda_slabs' if winding is not None else 'full_cpu_field'
         elif narrow_band:
@@ -531,8 +562,12 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                         options['probe_signs'] = probe_signs
                     if winding is not None and not probe and not sharpen and boxes is None and streaming:
                         options['prefetch'] = True
-                    return winding_slabs(mesh, mm, kernel, params, completed,
-                                         sharpen=sharpen, deadline=deadline, **options)
+                    surface = winding_slabs(mesh, mm, kernel, params, completed,
+                                            sharpen=sharpen, deadline=deadline, **options)
+                    if narrow_band and not surface.topology.isClosed():
+                        del surface
+                        raise RuntimeError('Узкая полоса CUDA оставила открытые контуры.')
+                    return surface
                 result = operation(mm.MeshPart(mesh), 0, params)
                 if narrow_band and not result.topology.isClosed():
                     item['closed_surface_band_fallback'] = True
@@ -553,6 +588,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                 if params.fwn is None:
                     raise
                 report['warnings'].append(f'Ошибка CUDA; повтор на CPU с тем же шагом: {exc}')
+                closed_gpu = False
                 cuda = winding = params.fwn = None
                 report['compute_device'] = item['fallback_device'] = 'cpu_native_parallel'
                 item.update(cuda_error=str(exc), field_evaluation='full_cpu_field')
@@ -565,7 +601,15 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                     # unwritten. Recompute the complete probe on CPU instead.
                     cpu_winding = mm.FastWindingNumber(mesh)
                     return winding_slabs(mesh, mm, cpu_winding, params, completed, probe_signs=probe_signs)
-                return operation(mm.MeshPart(mesh), 0, params)
+                result = operation(mm.MeshPart(mesh), 0, params)
+                if narrow_band:
+                    item['field_evaluation'] = 'closed_cpu_surface_band'
+                    if not result.topology.isClosed():
+                        del result
+                        params.closeHolesInHoleWindingNumber = True
+                        item['field_evaluation'] = 'full_cpu_field'
+                        result = operation(mm.MeshPart(mesh), 0, params)
+                return result
         finally:
             item['elapsed_seconds'] = time.monotonic()-started
             emit(f"{stage}: {item['elapsed_seconds']:.2f} с; compute_device={report['compute_device']}.")
@@ -653,7 +697,52 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                 report['warnings'].append(message)
                 emit(message)
 
-    if cells >= TIMING_PROBE_MIN_CELLS:
+    if giant_closed and cells > max(TIMING_PROBE_MIN_CELLS, DENSE_WINDING_VOXEL_LIMIT):
+        from .winding import compare_probe_surfaces
+        route = report['closed_band_selection'] = {'probes': [], 'selected': 'cpu'}
+        # Use identical native distance cutoffs and lattice on both devices.
+        # The first resolution warms the backend; the second measures more work.
+        factor = max(2, math.ceil((cells/4_000_000)**(1/3)))
+        allow_gpu = cuda is not None
+        for multiple in (2*factor, factor):
+            step = settings.quality_mm*multiple
+            stage = 'Оценка времени замкнутой полосы'
+            cpu_surface = reconstruct(False, step, probe=True, stage=stage)
+            record = {'step_mm': step, 'cpu_seconds': report['voxel_passes'][-1]['elapsed_seconds'],
+                      'triangles': cpu_surface.topology.numValidFaces(),
+                      'cpu_volume_mm3': cpu_surface.volume()}
+            route['probes'].append(record)
+            if allow_gpu:
+                closed_gpu = True
+                try:
+                    gpu_surface = reconstruct(False, step, probe=True, stage=stage)
+                    record.update(compare_probe_surfaces(cpu_surface, gpu_surface, mm, step, settings.quality_mm))
+                    record['cuda_seconds'] = report['voxel_passes'][-1]['elapsed_seconds']
+                    allow_gpu = bool(winding is not None and record['probe_matched'] and gpu_surface.topology.isClosed())
+                    del gpu_surface
+                except (RuntimeError, MemoryError) as exc:
+                    record['gpu_error'] = str(exc)
+                    allow_gpu = False
+                closed_gpu = False
+            del cpu_surface
+        closed_gpu = allow_gpu and record['cuda_seconds'] < .85*record['cpu_seconds']
+        if closed_gpu:
+            route['selected'] = 'cuda'
+        else:
+            winding = None
+        estimate_info = report['voxel_estimate']
+        estimate_info.update(method='measured_closed_band_probes', probe_factor=factor,
+                             probe_cells=math.prod(grid_for(step)), probe_seconds=record[route['selected']+'_seconds'],
+                             estimated_output_triangles=record['triangles']*factor**2)
+        # A short cold-start run cannot predict thousands of fine layers.
+        # Only extrapolate a consistent measured growth rate over a short span.
+        first, second = [p[route['selected']+'_seconds'] for p in route['probes']]
+        if first >= .25 and factor <= 8 and 4 <= second/first <= 8:
+            estimate_info['estimated_seconds'] = second*factor**math.log2(second/first)
+
+        tracker.checkpoint({'closed_band_selection': route})
+        emit(f"Замкнутая поверхность: выбран {route['selected'].upper()} по контрольным проходам.")
+    elif cells >= TIMING_PROBE_MIN_CELLS:
         if skip_probe:
             report['voxel_estimate'].update(method='bbox_and_surface_area',
                                             probe_skipped='closed_fixed_rims' if folded_rims else 'dense_input')
@@ -752,10 +841,27 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     try:
         result, check = full_result(use_sharp)
     except (RuntimeError, MemoryError) as exc:
-        if band_boxes is None:
+        if closed_gpu:
+            report['closed_band_selection']['fine_error'] = str(exc)
+        elif band_boxes is not None:
+            band_info['fallback_reason'] = str(exc)
+        else:
             raise
-        band_info['fallback_reason'] = str(exc)
         result, check = None, None
+    if closed_gpu:
+        coarse_volume = record['cpu_volume_mm3']
+        margin = min(.1*abs(coarse_volume), 2*mesh.area()*record['step_mm'])
+        gpu_ok = check is not None and valid(check) and abs(check['signed_volume_mm3']-coarse_volume) <= margin
+    if closed_gpu and not gpu_ok:
+        # A correct coarse result does not certify the fine surface. Re-run the
+        # established closed CPU route before considering any relaxed repair.
+        del result
+        closed_gpu, winding = False, None
+        report['closed_band_selection']['fine_fallback'] = 'invalid_cuda_surface'
+        for key in ('reconstruction_artifacts', 'reconstruction_seams', 'reconstruction_local_repair', 'voxel_patch'):
+            if key in report:
+                report['closed_band_selection'][key] = report.pop(key)
+        result, check = full_result(False)
     if band_boxes is not None:
         coarse_volume = band_info['full_probe_volume_mm3']
         # A full-grid probe also guards against a whole body disappearing.
@@ -1093,6 +1199,10 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
 
     dense = settings.simplify_curved and original['triangles'] >= DENSE_MESH_FACES
 
+    oversize = dense and original['triangles'] > OUTPUT_FACE_BUDGET
+    near_budget = None
+    hotspots = None
+
     def propose(factor, phase, base=None):
         nonlocal shellwise, prepared
         working = exported if base is None else base
@@ -1104,7 +1214,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         last_valid = None
 
         def checkpoint(candidate, stages):
-            nonlocal last_valid
+            nonlocal last_valid, near_budget, hotspots
             check = {'pass': len(stages), 'stages': stages}
             item['checkpoints'].append(check)
             if candidate.topology.numValidFaces() >= working.topology.numValidFaces():
@@ -1151,16 +1261,29 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 check['verification'] = {'verified': False, 'mode': 'measured_not_proven',
                     'max_deviation_mm': deviation, 'reference': 'repaired_mesh_before_simplification',
                     'method': 'bidirectional_vertices_to_surface'}
-                if math.isfinite(deviation) and deviation <= target:
+                within_q = oversize and info['triangles'] <= OUTPUT_FACE_BUDGET and deviation <= settings.quality_mm
+                if math.isfinite(deviation) and (deviation <= target or within_q):
                     if shape_reference is not None:
                         source_check = check['level_set_source_check'] = level_set_distances(
                             shape_reference, candidate, mm, settings.quality_mm)
                         if not source_check['within_step']:
                             check['reason'] = 'level_set_distance_exceeds_step'
                             return False
+                    if deviation > target:
+                        check['acceptance_limit_mm'] = settings.quality_mm
+                        if near_budget is None or info['triangles'] < near_budget[1]['triangles']:
+                            near_budget = candidate, info, item
+                            item.update(check)
+                        return False
                     if last_valid is None or info['triangles'] < last_valid[1]['triangles']:
                         last_valid = candidate, info, check
                     return True
+                if (oversize and near_budget is None and phase == 'conservative_seed' and
+                        prepared['candidate'] is exported and info['triangles'] <= OUTPUT_FACE_BUDGET and
+                        settings.quality_mm < deviation <= 1.2*settings.quality_mm):
+                    hotspots = rd.deviation_hotspots(exported, candidate, mm, settings.quality_mm,
+                                                     report.get('acceleration'))
+                    check['localized_hotspots'] = len(hotspots)
                 check['reason'] = 'sample_exceeds_tolerance'
             emit(f"Попытка {item['attempt']}, проход {len(stages)} отклонён: {rd.reason_text(check['reason'])}")
             return False
@@ -1173,7 +1296,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             options = {'checkpoint': checkpoint} if per_pass else {}
             if dense:
                 options['single_pass'] = True
-            if phase in {'endpoint_retry', 'dense_seed', 'conservative_seed', 'compact_endpoints'}:
+            if phase == 'protected_seed':
+                options['frozen_points'] = hotspots
+            if phase in {'protected_seed', 'endpoint_retry', 'dense_seed', 'conservative_seed', 'compact_endpoints'}:
                 options['endpoint_only'] = True
             if not shellwise:
                 if base is None and prepared is None:
@@ -1223,7 +1348,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             if candidate is not None:
                 seed = best = candidate, info, item
                 summary['search_stop'] = 'accepted_seed'
-                if (info['triangles'] <= original['triangles']//8 and
+                if (info['triangles'] <= min(original['triangles']//8, OUTPUT_FACE_BUDGET) and
                         item['verification']['max_deviation_mm'] >= .8*target):
                     summary['search_stop'] = 'dense_seed_near_budget'
                     break
@@ -1246,6 +1371,19 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 break
             if item.get('reason') == 'no_reducible_edges':
                 break
+        if near_budget is not None and (best is None or best[1]['triangles'] > OUTPUT_FACE_BUDGET):
+            best = seed = near_budget
+            best[2].pop('reason', None)
+            summary['search_stop'] = 'accepted_within_requested_tolerance'
+        if best is None and hotspots is not None and len(hotspots):
+            candidate, info, item = propose(.04, 'protected_seed')
+            if candidate is not None:
+                best = seed = candidate, info, item
+                summary['search_stop'] = 'accepted_protected_seed'
+            elif near_budget is not None:
+                best = seed = near_budget
+                best[2].pop('reason', None)
+                summary['search_stop'] = 'accepted_within_requested_tolerance'
         if best is None:
             summary['search_stop'] = 'dense_seed_unavailable'
     low, high = 0., .8
@@ -1323,6 +1461,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         accepted, info, item = best
         report['after'] = info
         summary.update(accepted=True, after=info['triangles'], accepted_attempt=item['attempt'],
+                       acceptance_limit_mm=item.get('acceptance_limit_mm', target),
                        error_scale=item['error_scale'], stages=item['stages'], verification=item['verification'])
     else:
         item = summary['attempts'][-1]
@@ -1469,10 +1608,26 @@ def _publish_cli(report, target):
         report['warnings'].append('STL сохранён, но не удалось записать JSON-отчёт: '+str(exc))
 
 
+def check_output_size(mesh, report, emit):
+    count = mesh.topology.numValidFaces()
+    if count <= OUTPUT_FACE_BUDGET:
+        return
+    message = f'Итоговая сетка содержит {count:,} треугольников при пороге {OUTPUT_FACE_BUDGET:,}.'
+    if message not in report['warnings']:
+        report['warnings'].append(message)
+        emit(message)
+    if (report.get('settings', {}).get('simplify_curved') and
+            report.get('before', {}).get('triangles', count) <= OUTPUT_FACE_BUDGET and
+            report['algorithm'] in {'closed_openvdb_level_set', 'sparse_openvdb_winding'}):
+        raise RuntimeError(message+' В пределах допуска не получен компактный результат. '
+                           'Увеличьте допуск или отключите «Упрощать всю поверхность» для вывода плотной сетки.')
+
+
 def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
     """Validate the serialized CLI output and retry earlier accepted stages if needed."""
     roundtrips = report['export_attempts'] = []
     while True:
+        check_output_size(final, report, emit)
         save_settings = mm.SaveSettings()
         save_settings.progress = tracker.callback(96, 97, 'Запись итогового STL')
         mm.saveMesh(final, tmp, save_settings)
@@ -1527,7 +1682,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.5.1',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.5.2',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1764,7 +1919,11 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             final = cleanup_exported(repaired, None, mm, settings, tracker, report, folder, emit, shape_reference)
             if final is not repaired and array_output is None:
                 fallbacks.append((repaired, after, 'cleanup'))
-    if settings.collapse_coplanar:
+    skip_planar = final.topology.numValidFaces() > OUTPUT_FACE_BUDGET
+    if settings.collapse_coplanar and skip_planar:
+        report['planar_finish'] = {'accepted': False, 'reason': 'oversize_planar_pass',
+                                   'before': final.topology.numValidFaces(), 'elapsed_seconds': 0.}
+    if settings.collapse_coplanar and not skip_planar:
         before_planar, before_planar_info = final, report['after']
         final = finish_planar_faces(repaired, final, mm, settings, tracker, report, emit, shape_reference)
         if final is not before_planar and array_output is None:
@@ -1806,13 +1965,14 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         stage = 'Передача проверенной сетки в Blender'
         tracker.update(96, stage)
         exported, final_info = final, report['after']
+        check_output_size(final, report, emit)
         report['serialization'] = write_indexed_mesh(exported, array_output)
         artifacts = dict(zip(('vertices', 'faces'), map(str, array_output)))
         report['final_roundtrips'] = 0  # STL round-trips only.
     report['after'] = final_info
     fallbacks.clear()
     del repaired, final, shape_reference
-    if settings.collapse_coplanar:
+    if settings.collapse_coplanar and not skip_planar:
         del before_planar
     report['steps'].append({'name': stage, 'elapsed_seconds': time.monotonic()-t})
     from .deviation import source_deviation

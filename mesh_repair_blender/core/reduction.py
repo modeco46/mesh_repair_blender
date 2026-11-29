@@ -14,28 +14,16 @@ from .compute import Projector, component_ids, cpu_count
 
 def deviation_hotspots(reference, candidate, mm, tolerance, acceleration=None):
     """Locate isolated deviations in both directions without copying a dense mesh."""
-    from meshlib import mrmeshnumpy as mn
+    from .local_tolerance import projected_excesses
     locations = []
-    for source, target in ((candidate, reference), (reference, candidate)):
-        points = source.points.vec_
-        n = len(points)
-        if source.topology.numValidVerts() != n or points.element_type_byte_size != 12 or not points.data_pointer():
-            return []
-        coords = np.ctypeslib.as_array((ctypes.c_float*(3*n)).from_address(points.data_pointer())).reshape(n, 3)
-        projector = Projector(target, mm, acceleration)
-        for start in range(0, n, 131072):
-            block = coords[start:start+131072]
-            projections = mm.std_vector_MeshProjectionResult()
-            projector.findProjections(projections, mn.fromNumpyArray(block.astype(np.float32)), None, None,
-                                      float(np.finfo(np.float32).max), 0.)
-            ids, squared = projection_arrays(projections, mm)
-            if len(ids) != len(block) or (ids < 0).any() or not np.isfinite(squared).all():
-                return []
-            offenders = block[squared > tolerance*tolerance]
-            if len(locations)+len(offenders) > 64:
-                return []
-            locations.extend(offenders.tolist())
-        del projector
+    try:
+        for source, target in ((candidate, reference), (reference, candidate)):
+            for _, points, _ in projected_excesses(source, target, mm, tolerance, acceleration):
+                if len(locations)+len(points) > 64:
+                    return []
+                locations.extend(points.tolist())
+    except (RuntimeError, MemoryError, ValueError):
+        return []
     return locations
 
 
@@ -597,10 +585,29 @@ def projection_arrays(projections, mm):
         raise ProjectionLayoutError(message) from exc
 
 
-def measured_distance(reference, candidate, mm):
-    # First argument is the TARGET surface. This samples vertices, not interiors.
+def measured_distance(reference, candidate, mm, measurements=None, cutoff=None):
+    """Measure both vertex-to-surface directions, or establish that a candidate already fails."""
     a, b = mm.MeshPart(reference), mm.MeshPart(candidate)
-    return math.sqrt(max(mm.findMaxDistanceSqOneWay(a, b), mm.findMaxDistanceSqOneWay(b, a)))
+    cap_sq = float(np.finfo(np.float32).max)
+    if cutoff is not None:
+        # Round outward so that hitting the SDK's float32 cap always exceeds cutoff.
+        cap_sq = float(np.nextafter(np.float32(cutoff**2), np.float32(np.inf)))
+        if measurements is not None:
+            measurements['measurement_cap_mm'] = math.sqrt(cap_sq)
+    largest = 0.
+    for name, target, source in (('result_to_source_mm', a, b), ('source_to_result_mm', b, a)):
+        squared = mm.findMaxDistanceSqOneWay(target, source, None, cap_sq)
+        if not math.isfinite(squared) or squared < 0:
+            return math.inf
+        distance = math.sqrt(squared)
+        if measurements is not None:
+            measurements[name] = distance
+        largest = max(largest, distance)
+        if cutoff is not None and squared >= cap_sq:
+            if measurements is not None:
+                measurements['max_is_lower_bound'] = True
+            break
+    return largest
 
 
 REASONS = {

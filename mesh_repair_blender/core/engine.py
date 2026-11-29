@@ -308,7 +308,7 @@ def clean_reconstruction_artifacts(mesh, info, mm, settings, report, emit):
     return mesh, info
 
 
-def level_set_distances(mesh, candidate, mm, q, translation=None):
+def level_set_distances(mesh, candidate, mm, q, translation=None, *, allow_local=False, acceleration=None):
     # "rigidB2A" maps the tested vertices into the target surface's coordinates.
     part, surface = mm.MeshPart(mesh), mm.MeshPart(candidate)
     to_world = mm.AffineXf3f.translation(translation) if translation is not None else None
@@ -316,9 +316,15 @@ def level_set_distances(mesh, candidate, mm, q, translation=None):
     cap_sq = (2*q)**2
     into_source = math.sqrt(mm.findMaxDistanceSqOneWay(part, surface, to_local, cap_sq))
     into_result = math.sqrt(mm.findMaxDistanceSqOneWay(surface, part, to_world, cap_sq))
-    return {'result_to_source_mm': into_source, 'source_to_result_mm': into_result, 'measurement_cap_mm': 2*q,
+    info = {'result_to_source_mm': into_source, 'source_to_result_mm': into_result, 'measurement_cap_mm': 2*q,
             'tolerance_mm': q, 'distance_method': 'bidirectional_vertices_to_surface',
             'within_step': all(math.isfinite(d) and d <= q for d in (into_source, into_result))}
+    info['max_deviation_mm'] = max(into_source, into_result)
+    info['accepted'] = info['within_step']
+    if allow_local and not info['accepted'] and all(map(math.isfinite, (into_source, into_result))):
+        from .local_tolerance import accept_measured
+        info['accepted'] = accept_measured(mesh, candidate, mm, q, info, acceleration, translation)
+    return info
 
 
 def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation):
@@ -359,8 +365,10 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
         # A valid solid alone does not prove that VDB kept a thin detail or a
         # folded sheet. Measure every vertex in both directions at the same q.
         # Cap only clearly failing distances so the native queries can exit early.
-        item.update(level_set_distances(mesh, candidate, mm, q, translation))
-        if not item['within_step']:
+        distance = level_set_distances(mesh, candidate, mm, q, translation, allow_local=not settings.strict_tolerance,
+                                       acceleration=report.get('acceleration'))
+        item.update(distance)
+        if not distance['accepted']:
             item['reason'] = 'level_set_distance_exceeds_step'
             return None
         item['accepted'] = True
@@ -1156,10 +1164,13 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
             item['reason'] = 'cleanup_shell_count_changed'
         elif not same_closed_surface_topology(report['after'], info):
             item['reason'] = 'cleanup_topology_changed'
-        elif shape_reference is not None and not level_set_distances(
-                shape_reference, candidate, mm, settings.quality_mm)['within_step']:
-            item['reason'] = 'level_set_distance_exceeds_step'
-        else:
+        elif shape_reference is not None:
+            checked = item['level_set_source_check'] = level_set_distances(
+                shape_reference, candidate, mm, settings.quality_mm, allow_local=not settings.strict_tolerance,
+                acceleration=report.get('acceleration'))
+            if not checked['accepted']:
+                item['reason'] = 'level_set_distance_exceeds_step'
+        if 'reason' not in item:
             exported = candidate
             report['after'] = info
             item.update(accepted=True, after=info['triangles'])
@@ -1179,6 +1190,7 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
 def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdir, shape_reference=None):
     """Search measured error against the unchanged repaired reference; prove once."""
     from . import reduction as rd
+    from .local_tolerance import accept_measured, LOCAL_FACTOR
     original = report['after']
     mode = 'proven' if settings.strict_tolerance else 'measured_not_proven'
     target = .95 * settings.quality_mm
@@ -1257,27 +1269,39 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 check['reason'] = 'volume_changed'
             else:
                 tracker.update(88, f"Подбор допуска: {item['attempt']}")
-                deviation = rd.measured_distance(exported, candidate, mm)
-                check['verification'] = {'verified': False, 'mode': 'measured_not_proven',
-                    'max_deviation_mm': deviation, 'reference': 'repaired_mesh_before_simplification',
+                verification = check['verification'] = {'verified': False, 'mode': 'measured_not_proven',
+                    'reference': 'repaired_mesh_before_simplification',
                     'method': 'bidirectional_vertices_to_surface'}
-                within_q = oversize and info['triangles'] <= OUTPUT_FACE_BUDGET and deviation <= settings.quality_mm
-                if math.isfinite(deviation) and (deviation <= target or within_q):
+                # Beyond 1.2q neither acceptance nor the protected retry is possible.
+                deviation = rd.measured_distance(exported, candidate, mm, verification, 1.2*settings.quality_mm)
+                verification['max_deviation_mm'] = deviation
+                compact = info['triangles'] <= OUTPUT_FACE_BUDGET
+                admissible = math.isfinite(deviation) and deviation <= target
+                if not admissible and not settings.strict_tolerance and (not oversize or compact):
+                    admissible = accept_measured(exported, candidate, mm, settings.quality_mm, verification,
+                                                 report.get('acceleration'))
+                reserve_for_proof = (settings.strict_tolerance and oversize and compact and
+                                     target < deviation <= settings.quality_mm)
+                if admissible or reserve_for_proof:
                     if shape_reference is not None:
                         source_check = check['level_set_source_check'] = level_set_distances(
-                            shape_reference, candidate, mm, settings.quality_mm)
-                        if not source_check['within_step']:
+                            shape_reference, candidate, mm, settings.quality_mm, allow_local=not settings.strict_tolerance,
+                            acceleration=report.get('acceleration'))
+                        if not source_check['accepted']:
                             check['reason'] = 'level_set_distance_exceeds_step'
                             return False
                     if deviation > target:
-                        check['acceptance_limit_mm'] = settings.quality_mm
+                        check['acceptance_limit_mm'] = (LOCAL_FACTOR if deviation > settings.quality_mm else 1.)*settings.quality_mm
+                    if reserve_for_proof:
                         if near_budget is None or info['triangles'] < near_budget[1]['triangles']:
                             near_budget = candidate, info, item
                             item.update(check)
                         return False
                     if last_valid is None or info['triangles'] < last_valid[1]['triangles']:
                         last_valid = candidate, info, check
-                    return True
+                    # Keep the checked snapshot and stop multi-pass QEM here if
+                    # a further pass would spend an already extended budget.
+                    return 'local_allowance' not in verification
                 if (oversize and near_budget is None and phase == 'conservative_seed' and
                         prepared['candidate'] is exported and info['triangles'] <= OUTPUT_FACE_BUDGET and
                         settings.quality_mm < deviation <= 1.2*settings.quality_mm):
@@ -1348,6 +1372,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             if candidate is not None:
                 seed = best = candidate, info, item
                 summary['search_stop'] = 'accepted_seed'
+                if 'local_allowance' in item['verification']:
+                    summary['search_stop'] = 'accepted_isolated_deviation'
+                    break
                 if (info['triangles'] <= min(original['triangles']//8, OUTPUT_FACE_BUDGET) and
                         item['verification']['max_deviation_mm'] >= .8*target):
                     summary['search_stop'] = 'dense_seed_near_budget'
@@ -1365,6 +1392,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                                     summary['search_stop'] = 'accepted_endpoint_refinement'
                             break
                         best = candidate, info, item
+                        if 'local_allowance' in item['verification']:
+                            summary['search_stop'] = 'accepted_isolated_deviation'
+                            break
                         summary['search_stop'] = 'accepted_refinement'
                         if info['triangles'] > previous*.97:
                             break
@@ -1415,6 +1445,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             # candidate, even if a later, larger scale gives a worse mesh.
             if best is None or info['triangles'] < best[1]['triangles']:
                 best = candidate, info, item
+            if 'local_allowance' in item['verification']:
+                summary['search_stop'] = 'isolated_deviation_reached'
+                break
             if item['verification']['max_deviation_mm'] < settings.quality_mm*1e-4:
                 # Exact planar collapse has no unused curved error budget.
                 break
@@ -1506,17 +1539,24 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
             return current
         # Always compare to the original repaired surface, not the preceding
         # simplified mesh. No independent second tolerance can accumulate.
-        measured = rd.measured_distance(reference, candidate, mm)
         proof = item['verification'] = {'verified': False, 'mode': 'measured_not_proven',
-            'max_deviation_mm': measured, 'reference': 'repaired_mesh_before_simplification',
+            'reference': 'repaired_mesh_before_simplification',
             'method': 'bidirectional_vertices_to_surface'}
-        if not math.isfinite(measured) or measured > settings.quality_mm*.95:
+        from .local_tolerance import LOCAL_FACTOR, accept_measured
+        measured = rd.measured_distance(reference, candidate, mm, proof, LOCAL_FACTOR*settings.quality_mm)
+        proof['max_deviation_mm'] = measured
+        if settings.strict_tolerance:
+            admissible = math.isfinite(measured) and measured <= settings.quality_mm*.95
+        else:
+            admissible = accept_measured(reference, candidate, mm, settings.quality_mm, proof, report.get('acceleration'))
+        if not admissible:
             item['reason'] = 'planar_finish_exceeds_total_tolerance'
             return current
         if shape_reference is not None:
             source_check = item['level_set_source_check'] = level_set_distances(
-                shape_reference, candidate, mm, settings.quality_mm)
-            if not source_check['within_step']:
+                shape_reference, candidate, mm, settings.quality_mm, allow_local=not settings.strict_tolerance,
+                acceleration=report.get('acceleration'))
+            if not source_check['accepted']:
                 item['reason'] = 'level_set_distance_exceeds_step'
                 return current
         if settings.strict_tolerance:
@@ -1682,7 +1722,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.5.2',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.5.3',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1982,7 +2022,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     t = time.monotonic()
     try:
         report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
-            map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit)
+            map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
+            allow_local=not settings.strict_tolerance)
     except (RuntimeError, MemoryError) as exc:
         if array_output is None:
             raise  # CLI explicitly requested a sidecar together with the STL.
@@ -1999,7 +2040,22 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     except (RuntimeError, MemoryError) as exc:
         report['warnings'].append(f'Не удалось рассчитать статистику плоскостей: {exc}')
     deviation = report['source_deviation']['max_deviation_mm']
-    if deviation is not None and (not math.isfinite(deviation) or deviation > settings.quality_mm):
+    selected_stage = report.get('planar_finish', {})
+    if not selected_stage.get('accepted'):
+        selected_stage = report.get('simplification', {})
+    if selected_stage.get('accepted'):
+        allowance = selected_stage['verification'].get('local_allowance', {})
+        if allowance.get('accepted'):
+            report['warnings'].append(f"При упрощении использован локальный допуск. Участков — {len(allowance['centers_mm'])}, "
+                                      f"измеренный максимум {allowance['max_deviation_mm']:.6g} мм "
+                                      f"при номинале {settings.quality_mm:g} мм.")
+    allowance = report['source_deviation'].get('local_allowance', {})
+    if allowance.get('accepted'):
+        message = (f"Локальное превышение на исходной поверхности. Участков — {len(allowance['centers_mm'])}, "
+                   f"максимум {deviation:.6g} мм, локальный предел {allowance['limit_mm']:.6g} мм.")
+        report['warnings'].append(message)
+        emit(message)
+    elif deviation is not None and (not math.isfinite(deviation) or deviation > settings.quality_mm):
         report['warnings'].append(f'Отклонение наружных вершин исходника {deviation:.6g} мм '
                                   f'превышает выбранный шаг {settings.quality_mm:g} мм. Проверьте места ремонта.')
     from .inspection import shell_summary

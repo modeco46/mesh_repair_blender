@@ -33,7 +33,7 @@ _LAST_REPAIR = None
 
 class MeshRepairSettings(PropertyGroup):
     quality_mm: FloatProperty(
-        name="Допуск, мм", description="Шаг ремонта и предел упрощения", default=0.02,
+        name="Допуск, мм", description="Шаг ремонта. При обычном упрощении единичные участки могут превысить допуск до 12%", default=0.02,
         min=0.001, max=0.5, precision=3,
     )
     collapse_coplanar: BoolProperty(name="Схлопывать плоскости", default=True)
@@ -44,7 +44,7 @@ class MeshRepairSettings(PropertyGroup):
     simplify_curved: BoolProperty(name="Упрощать всю поверхность", default=True)
     strict_tolerance: BoolProperty(
         name="Строго доказывать допуск", default=False,
-        description="Медленная численная верхняя граница для всей поверхности",
+        description="Проверять верхнюю границу отклонения упрощённой поверхности в пределах выбранного допуска",
     )
     weld_close_vertices: BoolProperty(
         name="Склеивать близкие вершины", default=True,

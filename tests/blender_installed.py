@@ -69,7 +69,9 @@ def check_large_repair(addon):
     assert 2*info['vertices'] == info['triangles']  # Exactly one handle.
     assert info['triangles'] < 200_000 and 15.0 < info['signed_volume_mm3'] < 15.5
     deviation = report['source_deviation']['max_deviation_all_mm']
-    assert deviation <= .010001 and len(runtime.result_object.data.polygons) == info['triangles']
+    assert deviation <= .010001, (deviation, report['simplification'].get('level_set_source_check'),
+                                  report.get('planar_finish', {}).get('level_set_source_check'))
+    assert len(runtime.result_object.data.polygons) == info['triangles']
     print('DENSE_INSTALLED_REPAIR_OK', info['triangles'], info['signed_volume_mm3'], deviation, report['elapsed_seconds'])
 
 

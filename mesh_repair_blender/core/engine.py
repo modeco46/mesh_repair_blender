@@ -1221,6 +1221,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         item = {'attempt': len(summary['attempts'])+1, 'phase': phase, 'shellwise': shellwise,
                 'input_triangles': working.topology.numValidFaces(),
                 'error_scale': factor, 'max_error_mm': settings.quality_mm*factor, 'checkpoints': []}
+        compact_base = ((base is not None and item['input_triangles'] <= OUTPUT_FACE_BUDGET) or
+                        (best is not None and best[1]['triangles'] <= OUTPUT_FACE_BUDGET))
         summary['attempts'].append(item)
         t = time.monotonic()
         last_valid = None
@@ -1276,16 +1278,20 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 deviation = rd.measured_distance(exported, candidate, mm, verification, 1.2*settings.quality_mm)
                 verification['max_deviation_mm'] = deviation
                 compact = info['triangles'] <= OUTPUT_FACE_BUDGET
+                compact_saved = compact_base or (last_valid is not None and last_valid[1]['triangles'] <= OUTPUT_FACE_BUDGET)
+                allow_local = not settings.strict_tolerance and not compact_saved
                 admissible = math.isfinite(deviation) and deviation <= target
                 if not admissible and not settings.strict_tolerance and (not oversize or compact):
-                    admissible = accept_measured(exported, candidate, mm, settings.quality_mm, verification,
-                                                 report.get('acceleration'))
+                    admissible = deviation <= settings.quality_mm
+                    if not admissible and allow_local:
+                        admissible = accept_measured(exported, candidate, mm, settings.quality_mm, verification,
+                                                     report.get('acceleration'))
                 reserve_for_proof = (settings.strict_tolerance and oversize and compact and
                                      target < deviation <= settings.quality_mm)
                 if admissible or reserve_for_proof:
                     if shape_reference is not None:
                         source_check = check['level_set_source_check'] = level_set_distances(
-                            shape_reference, candidate, mm, settings.quality_mm, allow_local=not settings.strict_tolerance,
+                            shape_reference, candidate, mm, settings.quality_mm, allow_local=allow_local,
                             acceleration=report.get('acceleration'))
                         if not source_check['accepted']:
                             check['reason'] = 'level_set_distance_exceeds_step'
@@ -1299,9 +1305,12 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                         return False
                     if last_valid is None or info['triangles'] < last_valid[1]['triangles']:
                         last_valid = candidate, info, check
+                    if ('local_allowance' in verification or
+                            'local_allowance' in check.get('level_set_source_check', {})):
+                        check['used_local_allowance'] = True
                     # Keep the checked snapshot and stop multi-pass QEM here if
                     # a further pass would spend an already extended budget.
-                    return 'local_allowance' not in verification
+                    return not check.get('used_local_allowance')
                 if (oversize and near_budget is None and phase == 'conservative_seed' and
                         prepared['candidate'] is exported and info['triangles'] <= OUTPUT_FACE_BUDGET and
                         settings.quality_mm < deviation <= 1.2*settings.quality_mm):
@@ -1372,7 +1381,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             if candidate is not None:
                 seed = best = candidate, info, item
                 summary['search_stop'] = 'accepted_seed'
-                if 'local_allowance' in item['verification']:
+                if item.get('used_local_allowance'):
                     summary['search_stop'] = 'accepted_isolated_deviation'
                     break
                 if (info['triangles'] <= min(original['triangles']//8, OUTPUT_FACE_BUDGET) and
@@ -1392,7 +1401,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                                     summary['search_stop'] = 'accepted_endpoint_refinement'
                             break
                         best = candidate, info, item
-                        if 'local_allowance' in item['verification']:
+                        if item.get('used_local_allowance'):
                             summary['search_stop'] = 'accepted_isolated_deviation'
                             break
                         summary['search_stop'] = 'accepted_refinement'
@@ -1445,7 +1454,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             # candidate, even if a later, larger scale gives a worse mesh.
             if best is None or info['triangles'] < best[1]['triangles']:
                 best = candidate, info, item
-            if 'local_allowance' in item['verification']:
+            if item.get('used_local_allowance'):
                 summary['search_stop'] = 'isolated_deviation_reached'
                 break
             if item['verification']['max_deviation_mm'] < settings.quality_mm*1e-4:
@@ -1496,6 +1505,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         summary.update(accepted=True, after=info['triangles'], accepted_attempt=item['attempt'],
                        acceptance_limit_mm=item.get('acceptance_limit_mm', target),
                        error_scale=item['error_scale'], stages=item['stages'], verification=item['verification'])
+        if 'level_set_source_check' in item:
+            summary['level_set_source_check'] = item['level_set_source_check']
     else:
         item = summary['attempts'][-1]
         summary['reason'] = item.get('reason', 'native_error')
@@ -1545,16 +1556,29 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
         from .local_tolerance import LOCAL_FACTOR, accept_measured
         measured = rd.measured_distance(reference, candidate, mm, proof, LOCAL_FACTOR*settings.quality_mm)
         proof['max_deviation_mm'] = measured
+        compact_saved = current is not reference and before['triangles'] <= OUTPUT_FACE_BUDGET
+        previous = report.get('simplification', {})
+        if not previous.get('accepted'):
+            previous = {}
+        # Preserve the limit actually achieved against each reference. A seed
+        # already using a local allowance can still shed planar seams if it
+        # passes the complete audit against that same original surface again.
+        prior_local = previous.get('verification', {}).get('local_allowance', {}).get('accepted', False)
+        allow_local = not settings.strict_tolerance and (not compact_saved or prior_local)
         if settings.strict_tolerance:
             admissible = math.isfinite(measured) and measured <= settings.quality_mm*.95
-        else:
+        elif allow_local:
             admissible = accept_measured(reference, candidate, mm, settings.quality_mm, proof, report.get('acceleration'))
+        else:
+            admissible = measured <= settings.quality_mm
         if not admissible:
             item['reason'] = 'planar_finish_exceeds_total_tolerance'
             return current
         if shape_reference is not None:
+            prior_source_local = previous.get('level_set_source_check', {}).get('local_allowance', {}).get('accepted', False)
+            allow_source_local = not settings.strict_tolerance and (not compact_saved or prior_source_local)
             source_check = item['level_set_source_check'] = level_set_distances(
-                shape_reference, candidate, mm, settings.quality_mm, allow_local=not settings.strict_tolerance,
+                shape_reference, candidate, mm, settings.quality_mm, allow_local=allow_source_local,
                 acceleration=report.get('acceleration'))
             if not source_check['accepted']:
                 item['reason'] = 'level_set_distance_exceeds_step'
@@ -2044,7 +2068,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if not selected_stage.get('accepted'):
         selected_stage = report.get('simplification', {})
     if selected_stage.get('accepted'):
-        allowance = selected_stage['verification'].get('local_allowance', {})
+        allowance = (selected_stage['verification'].get('local_allowance') or
+                     selected_stage.get('level_set_source_check', {}).get('local_allowance', {}))
         if allowance.get('accepted'):
             report['warnings'].append(f"При упрощении использован локальный допуск. Участков — {len(allowance['centers_mm'])}, "
                                       f"измеренный максимум {allowance['max_deviation_mm']:.6g} мм "

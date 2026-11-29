@@ -146,6 +146,29 @@ def test_caps_obvious_failure_only_and_skips_clean_direction_in_local_audit(fine
     assert 'max_is_lower_bound' not in report
 
 
+def test_compact_seed_preserves_nominal_source_tolerance_in_refinement_and_planar_finish(fine_cube, monkeypatch):
+    original = raised(fine_cube, [(.5, .5)], 1.1*Q)
+    reconstructed = raised(fine_cube, [(.5, .5)], .2*Q)
+    medium = cube()
+    subdivide = mm.SubdivideSettings()
+    subdivide.maxEdgeLen, subdivide.maxAngleChangeAfterFlip = .15, 0
+    mm.subdivideMesh(medium, subdivide)
+    seed = raised(medium, [(.5, .5)], .18*Q)
+    flat = cube()
+    monkeypatch.setattr(engine, 'DENSE_MESH_FACES', 1000)
+    monkeypatch.setattr(reduction, 'propose_reduction',
+                        lambda mesh, *args, **options: (seed if mesh is reconstructed else flat, [{}]))
+    settings = engine.Settings(Q, simplify_curved=True, collapse_coplanar=True)
+    tracker = engine.Progress(lambda _: None)
+    report = {'after': engine.diagnostics(reconstructed, mm), 'warnings': [], 'steps': [],
+              'acceleration': {'cuda_disabled': True}}
+    kept = engine.simplify_attempts(reconstructed, None, mm, settings, tracker, report, lambda _: None, None, original)
+    assert kept is seed and len(report['simplification']['attempts']) >= 2
+    assert report['simplification']['level_set_source_check']['within_step']
+    result = engine.finish_planar_faces(reconstructed, kept, mm, settings, tracker, report, lambda _: None, original)
+    assert result is seed and report['planar_finish']['reason'] == 'level_set_distance_exceeds_step'
+
+
 @pytest.mark.parametrize('strict', [False, True])
 def test_dense_worker_accepts_compact_local_exception_only_in_measured_mode(tmp_path, monkeypatch, fine_cube, strict):
     src = tmp_path/'one-spike.stl'

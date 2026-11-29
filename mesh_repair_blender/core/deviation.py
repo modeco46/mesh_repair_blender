@@ -81,12 +81,9 @@ def recover_exterior_details(source, current, voxel_reference, mm, q, accelerati
     """Recover isolated sub-voxel losses on an already simplified, closed surface."""
     from .engine import diagnostics, level_set_distances, valid
 
-    checked = source_deviation(source, current, mm, q, None, acceleration, allow_local=True)
+    checked = source_deviation(source, current, mm, q, None, acceleration)
     count = checked['vertices_over_quality']
     report.update(accepted=False, exterior_over_before=count, max_before_mm=checked['max_deviation_mm'])
-    if checked.get('local_allowance', {}).get('accepted'):
-        report.update(reason='isolated_exterior_deviation', local_allowance=checked['local_allowance'])
-        return current, None
     # The ten recorded peaks cover all offenders only in this case. Larger
     # mismatches require reconstruction; a local vertex adjustment cannot fix them.
     if not 0 < count <= len(checked['top10']) or checked['max_deviation_mm'] > 1.25*q:

@@ -56,6 +56,71 @@ def surface_fidelity(source, candidate, mm, quality, acceleration):
             'accepted': math.isfinite(reverse) and reverse <= quality and measured['vertices_over_quality'] == 0}
 
 
+def _stl_connectivity(mesh, filename, mm, expected, shell_sizes):
+    from .engine import diagnostics, valid
+    mm.saveMesh(mesh, filename)
+    restored = mm.loadMesh(filename)
+    info = diagnostics(restored, mm)
+    matches = valid(info) and all(info[k] == expected[k] for k in ('vertices', 'triangles', 'components'))
+    if matches and len(shell_sizes) > 1:
+        matches = shell_sizes == sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(restored)))
+    return matches, info
+
+
+def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, folder):
+    """Keep indexed connectivity across STL export at zero-width Boolean contacts."""
+    from .reduction import vertex_displacement_bound
+    item = report['surface_union']['stl_contacts'] = {'accepted': False}
+    try:
+        contacts = mm.findCloseVertices(mesh, 0.)
+        count = item['coincident_vertices'] = contacts.count()
+        if not count:
+            item['reason'] = 'unique_coordinates'
+            return mesh, info
+        tracker.update(95, 'Проверка связности Boolean при записи STL')
+        shell_sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)))
+        with tempfile.TemporaryDirectory(prefix='contacts-', dir=folder) as temp:
+            path = Path(temp)/'contacts.stl'
+            stable, item['before_stl'] = _stl_connectivity(mesh, path, mm, info, shell_sizes)
+            if stable:
+                item['reason'] = 'already_stable'
+                return mesh, info
+            if count > 8192:
+                raise ValueError('Область соприкосновения слишком велика для локальной правки.')
+            # Pull each coincident vertex into its own incident fan. Roll back
+            # only the moves whose faces collide; all other coordinates stay put.
+            candidate = mm.Mesh(mesh)
+            relax = mm.MeshRelaxParams()
+            relax.region, relax.iterations, relax.force = contacts, 1, .25
+            relax.limitNearInitial, relax.maxInitialDist = True, settings.quality_mm*.004
+            mm.relax(candidate, relax)
+            hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
+            if 0 < hits.count() <= 64:
+                for v in mm.getIncidentVerts(candidate.topology, hits) & contacts:
+                    candidate.points[v] = mesh.points[v]
+                candidate.invalidateCaches()
+                hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
+            if hits.count():
+                raise ValueError('Разведение контактов создало пересечения.')
+            proof = item['displacement'] = vertex_displacement_bound(mesh, candidate, settings.quality_mm*.01)
+            if not proof['verified'] or any(mm.dot(mesh.dirDblArea(f), candidate.dirDblArea(f)) <= 0
+                    for f in mm.getIncidentFaces(mesh.topology, contacts)):
+                raise ValueError('Не подтверждены смещение и ориентация граней.')
+            stable, item['after_stl'] = _stl_connectivity(candidate, path, mm, info, shell_sizes)
+            if not stable:
+                raise ValueError('Связность при повторном чтении STL различается.')
+            check = item['fidelity'] = surface_fidelity(source, candidate, mm, settings.quality_mm, report['acceleration'])
+            if not check['accepted']:
+                raise ValueError('Наружная поверхность вышла за допуск.')
+        item['accepted'] = True
+        return candidate, dict(info, signed_volume_mm3=candidate.volume())
+    except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+        item['reason'] = str(exc)
+        if 'before_stl' in item:
+            report['warnings'].append('В местах касания связность при экспорте в STL может измениться. '+str(exc))
+        return mesh, info
+
+
 def _clean(mesh, mm, settings, tracker, audit):
     from .engine import diagnostics, repair_reconstruction_intersections, valid
     if not mesh.topology.isClosed() or not mesh.topology.checkValidity():

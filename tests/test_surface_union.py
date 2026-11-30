@@ -1,8 +1,9 @@
 import json
 import time
 
+import numpy as np
 import pytest
-from meshlib import mrmeshpy as mm
+from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
 from mesh_repair_blender.core import engine, surface_union as su
 
@@ -78,6 +79,28 @@ def test_source_and_binary_stl_agree_after_boolean(tmp_path):
     assert data['source_deviation']['vertices_over_quality'] == 0
     assert len(data['surface_union']['attempts']) >= 1
     assert json.dumps(engine.clean_json(data), allow_nan=False)
+
+
+def test_stl_preserves_two_bodies_meeting_at_an_edge(tmp_path):
+    left = cube(0, 1)
+    right = cube(1, 1)
+    right.transform(mm.AffineXf3f.translation(mm.Vector3f(0, 1, 0)))
+    left.addMesh(right)
+    # Interleave the triangles, as in an arrangement. Welding one four-face
+    # edge during STL import joins the two distinct solids.
+    faces = mn.getNumpyFaces(left.topology)
+    mesh = mn.meshFromFacesVerts(np.random.default_rng(0).permutation(faces), mn.getNumpyVerts(left))
+    before = engine.diagnostics(mesh, mm)
+    report = {'surface_union': {}, 'acceleration': {'cuda_disabled': True}, 'warnings': []}
+    repaired, checked = su.stabilize_stl_contacts(mesh, mesh, before, mm, engine.Settings(.005),
+                                                    engine.Progress(lambda _: None), report, tmp_path)
+    audit = report['surface_union']['stl_contacts']
+    assert audit['accepted'] and audit['before_stl']['components'] == 1
+    assert repaired.topology == mesh.topology and checked['components'] == 2
+    assert audit['displacement']['upper_bound_mm'] < .00005
+    assert audit['fidelity']['accepted'] and engine.valid(audit['after_stl'])
+    assert su._stl_connectivity(repaired, tmp_path/'result.stl', mm, before, [12, 12])[0]
+    assert mm.findCloseVertices(mesh, 0.).count() == 4
 
 
 def test_budget_rescue_caps_native_edge_collapses():

@@ -1537,7 +1537,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         summary['verification'] = item.get('verification', {})
         emit('Сохранена сетка без упрощения. ' + summary['reason_ru'])
         if summary['reason'] != 'no_reducible_edges':
-            report['warnings'].append(summary['reason_ru'])
+            report['warnings'].append('Вариант общего упрощения отклонён. '+summary['reason_ru'])
     summary['elapsed_seconds'] = time.monotonic()-started
     emit(f"Упрощение: {summary['before']:,} → {summary['after']:,} треугольников.")
     report['steps'].append({'name': 'Упрощение', 'elapsed_seconds': summary['elapsed_seconds']})
@@ -1754,6 +1754,8 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
         elif stage == 'planar_finish':
             report['planar_finish'].update(accepted=False, after=restored['triangles'],
                                           reason='export_validation_failed')
+        elif stage == 'stl_contacts':
+            report['surface_union']['stl_contacts'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'exterior_recovery':
             report['exterior_recovery'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'voxel_handle':
@@ -2038,6 +2040,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 if report.get(name, {}).get('accepted'):
                     report[name].update(accepted=False, reason='union_exterior_tolerance', after=after['triangles'])
             emit('Сохранена проверенная сетка до упрощения по допуску наружной поверхности.')
+    if report['algorithm'] == 'surface_solid_union' and not settings.strict_tolerance:
+        from .surface_union import stabilize_stl_contacts
+        contact_base, contact_info = final, report['after']
+        final, report['after'] = stabilize_stl_contacts(reference, final, contact_info, mm, settings, tracker, report, folder)
+        if final is not contact_base and array_output is None:
+            fallbacks.append((contact_base, contact_info, 'stl_contacts'))
+        del contact_base
     if (report['algorithm'] == 'sparse_openvdb_winding' and not settings.strict_tolerance
             and final is not repaired and final.topology.numValidFaces() < DENSE_MESH_FACES
             and reference.topology.numValidFaces() < DENSE_MESH_FACES):

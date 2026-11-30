@@ -133,6 +133,33 @@ def check_open_relief(addon):
     print('OPEN_RELIEF_INSTALLED_OK', info['triangles'], info['signed_volume_mm3'], report['elapsed_seconds'])
 
 
+def check_folded_assembly(addon):
+    # Self-crossing operand, regular intersecting operand, live installed worker.
+    corners = np.array([(0,0,0), (0,1,0), (1,1,0), (1,0,0), (0,0,1), (0,1,1), (1,1,1), (1,0,1)], float)
+    faces = [(0,1,2),(2,3,0),(0,4,5),(5,1,0),(0,3,7),(7,4,0),
+             (6,5,4),(4,7,6),(1,5,6),(6,2,1),(6,7,3),(3,2,6)]
+    folded = corners + (-.25, 0, 0)
+    folded[7] = (.55, .2, -.5)
+    bpy.ops.object.select_all(action='DESELECT')
+    for name, points in [('solid', 2*corners), ('folded', folded)]:
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(points.tolist(), [], faces)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+    settings = bpy.context.scene.mesh_repair_settings
+    settings.remove_small_shells = False
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert runtime.stage == 'Готово', report.get('error')
+    assert report['algorithm'] == 'surface_solid_union', report.get('surface_union')
+    info = report['after']
+    assert info['closed'] and info['self_intersecting_faces'] == info['boundary_loops'] == 0
+    assert report['source_deviation']['vertices_over_quality'] == 0
+    print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -171,7 +198,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.5.3" and report["engine_revision"] == "blender-1.5.3"
+    assert report["blender_addon_version"] == "1.6.0" and report["engine_revision"] == "blender-1.6.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -187,6 +214,7 @@ def main():
     print("INSTALLED_REPAIR_OK", info["triangles"], info["signed_volume_mm3"], report["elapsed_seconds"])
     check_large_repair(addon)
     check_open_relief(addon)
+    check_folded_assembly(addon)
 
 
 if __name__ == "__main__":

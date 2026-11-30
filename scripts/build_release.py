@@ -13,7 +13,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "mesh_repair_blender"
-DEPENDENCIES = ("numpy==2.2.4", "scipy==1.16.3", "meshlib==3.1.4.297")
+DEPENDENCIES = ("numpy==2.2.4", "scipy==1.16.3", "libigl==2.6.3", "meshlib==3.1.4.297")
 PLATFORMS = {
     "windows-x64": ["win_amd64"],
     "linux-x64": ["manylinux_2_28_x86_64", "manylinux2014_x86_64"],
@@ -39,6 +39,15 @@ def extract_wheels(wheels: list[Path], vendor: Path) -> None:
             for member in archive.infolist():
                 if member.is_dir() or ".data/scripts/" in member.filename:
                     continue
+                if wheel.name.startswith("libigl-"):
+                    # Only the core import chain and the exact CGAL arrangement are used.
+                    # Exclude optional TetGen, Triangle, examples, headers and static archives.
+                    name = member.filename
+                    if not (name.startswith(("libigl-", "libigl.libs/", "bin/", "share/doc/libigl/LICENSE")) or
+                            name in ("igl/__init__.py", "igl/copyleft/__init__.py", "igl/copyleft/cgal/__init__.py") or
+                            name.startswith(("igl/pyigl_core.", "igl/copyleft/pyigl_copyleft_core.",
+                                             "igl/copyleft/cgal/pyigl_copyleft_cgal."))):
+                        continue
                 archive.extract(member, vendor)
 
 

@@ -235,13 +235,12 @@ def union_between_shells(mesh, info, mm, settings, tracker, report, emit):
         after = diagnostics(repaired, mm)
     except (RuntimeError, MemoryError) as exc:
         item.update(reason='union_failed', error=str(exc), elapsed_seconds=time.monotonic()-started)
-        report['warnings'].append(f'Булево объединение оболочек не удалось ({exc}); выполнено воксельное восстановление.')
-        emit('Булево объединение не удалось; воксельное восстановление.')
+        emit(f'Прямое булево объединение оболочек отклонено ({exc}).')
         return None, None
     item['elapsed_seconds'] = time.monotonic()-started
     if not valid(after):
         item.update(reason='union_invalid', after=after)
-        emit('Результат объединения не прошёл проверку; воксельное восстановление.')
+        emit('Результат прямого объединения не прошёл проверку.')
         return None, None
     item.update(accepted=True, after=after)
     report['algorithm'] = 'solid_union'
@@ -803,9 +802,15 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         if not sharpen and result.topology.numValidFaces() >= DENSE_MESH_FACES:
             tracker.update(65, 'Очистка оболочек воксельной поверхности')
             result, check = clean_reconstruction_artifacts(result, topology_info(result, mm), mm, settings, report, emit)
-            tracker.update(65, 'Проверка пересечений воксельной поверхности')
-            collisions = mm.findSelfCollidingTrianglesBS(mm.MeshPart(result))
-            check['self_intersecting_faces'] = collisions.count()
+            collisions = None
+            if band_boxes is not None and not use_scan and not check['closed'] and 0 < check['boundary_loops'] <= 32:
+                # A rejected open band is about to be rebuilt. A successful seam
+                # patch below receives its own complete intersection check.
+                check.update(self_intersecting_faces=None, collision_check='deferred_until_seams_closed')
+            else:
+                tracker.update(65, 'Проверка пересечений воксельной поверхности')
+                collisions = mm.findSelfCollidingTrianglesBS(mm.MeshPart(result))
+                check['self_intersecting_faces'] = collisions.count()
             if (check['closed'] and check['topology_valid'] and 0 < collisions.count() <=
                     min(256, max(settings.local_fix_max_faces, int(check['triangles']*settings.local_fix_fraction)))):
                 from .seams import relax_voxel_patch
@@ -947,7 +952,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         use_sharp = False
     if not use_sharp and not valid(check) and check['topology_valid']:
         threshold = max(settings.local_fix_max_faces, int(check['triangles']*settings.local_fix_fraction))
-        if (check['boundary_loops'] <= 200 and check['self_intersecting_faces'] <= threshold
+        if (check['boundary_loops'] <= 200 and check['self_intersecting_faces'] is not None
+                and check['self_intersecting_faces'] <= threshold
                 and settings.accurate_winding_max_seconds > 0):
             # Near touching surfaces the approximate winding field can change
             # sign unreliably. Re-evaluate it more accurately, once, on the SAME
@@ -977,7 +983,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     return result
 
 
-def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, report, emit, *, initial_collisions=None):
+def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, report, emit, *, initial_collisions=None,
+                                        stage='Локальное исправление воксельной поверхности'):
     """Keep bounded partial improvements and work on remaining collisions only."""
     from . import reduction as rd
     threshold = max(settings.local_fix_max_faces, int(info['triangles']*settings.local_fix_fraction))
@@ -989,7 +996,7 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
         return mesh, info
     item['attempted'] = True
     started = time.monotonic()
-    tracker.update(65, 'Локальное исправление воксельной поверхности')
+    tracker.update(65, stage)
     emit(f"Воксельная поверхность: локальное исправление {info['self_intersecting_faces']} пересекающихся граней.")
     item['attempts'] = []
     best, best_info = mesh, info
@@ -1329,6 +1336,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             options = {'checkpoint': checkpoint} if per_pass else {}
             if dense:
                 options['single_pass'] = True
+            if phase == 'budget_endpoints':
+                options['target_faces'] = OUTPUT_FACE_BUDGET * 98 // 100
+                options['endpoint_only'] = True
             if phase == 'protected_seed':
                 options['frozen_points'] = hotspots
             if phase in {'protected_seed', 'endpoint_retry', 'dense_seed', 'conservative_seed', 'compact_endpoints'}:
@@ -1341,7 +1351,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                     base, mm, components=original['components'])
             candidate, stages = reduce(working, mm, settings, tracker, error_scale=factor,
                 preserve_planar_corners=report.get('algorithm') in {
-                    'surface_repair', 'solid_union', 'grouped_solid_union', 'closed_components_preserved'}, **options)
+                    'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'closed_components_preserved'}, **options)
             if not item['checkpoints']:
                 checkpoint(candidate, stages)
             if not item['checkpoints']:
@@ -1376,7 +1386,12 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         summary['search_strategy'] = 'progressive_dense'
         # Start with existing vertices. Typically a voxel surface loses most
         # faces in this step. Only a rejected seed permits one dense retry.
-        for factor, phase in ((.15625, 'dense_seed'), (.04, 'conservative_seed')):
+        seeds = ((.15625, 'dense_seed'), (.04, 'conservative_seed'))
+        source = report.get('before', {})
+        if (report.get('algorithm') == 'sparse_openvdb_winding' and source.get('components') == 1
+                and original['triangles'] >= 20_000_000 and original['triangles'] >= 40*source['triangles']):
+            seeds = tuple(reversed(seeds))
+        for factor, phase in seeds:
             candidate, info, item = propose(factor, phase)
             if candidate is not None:
                 seed = best = candidate, info, item
@@ -1414,6 +1429,14 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             best = seed = near_budget
             best[2].pop('reason', None)
             summary['search_stop'] = 'accepted_within_requested_tolerance'
+        if (best is not None and OUTPUT_FACE_BUDGET < best[1]['triangles'] <= 2*OUTPUT_FACE_BUDGET
+                and original['components'] == 1 and not best[2].get('used_local_allowance')):
+            # Reduce only the missing fraction on an already validated seed. An
+            # unrestricted second pass can destroy thin contacts far below the cap.
+            candidate, info, item = propose(.15625, 'budget_endpoints', base=best[0])
+            if candidate is not None and info['triangles'] <= OUTPUT_FACE_BUDGET:
+                best = candidate, info, item
+                summary['search_stop'] = 'accepted_budget_refinement'
         if best is None and hotspots is not None and len(hotspots):
             candidate, info, item = propose(.04, 'protected_seed')
             if candidate is not None:
@@ -1682,7 +1705,7 @@ def check_output_size(mesh, report, emit):
         emit(message)
     if (report.get('settings', {}).get('simplify_curved') and
             report.get('before', {}).get('triangles', count) <= OUTPUT_FACE_BUDGET and
-            report['algorithm'] in {'closed_openvdb_level_set', 'sparse_openvdb_winding'}):
+            report['algorithm'] in {'closed_openvdb_level_set', 'sparse_openvdb_winding', 'surface_solid_union'}):
         raise RuntimeError(message+' В пределах допуска не получен компактный результат. '
                            'Увеличьте допуск или отключите «Упрощать всю поверхность» для вывода плотной сетки.')
 
@@ -1746,7 +1769,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.5.3',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1843,7 +1866,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         repaired = after = None
     else:
         info = diagnostics(mesh, mm)
-        repaired, after = local_repair(mesh, info, mm, settings, tracker, report, emit)
+        if (info['closed'] and info['components'] > 1 and info['self_intersecting_faces']
+                and not hole_report['pending_local_fix']):
+            repaired = after = None
+            report['local_repair'] = {'attempted': False, 'accepted': False, 'threshold_faces': local_limit,
+                                      'reason': 'closed_assembly_to_union'}
+        else:
+            repaired, after = local_repair(mesh, info, mm, settings, tracker, report, emit)
     report['after_hole_filling'] = info
     pending = hole_report['pending_local_fix']
     if pending:
@@ -1897,13 +1926,17 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         else:
             repaired, after = mesh, info
             report['algorithm'] = 'closed_components_preserved'
-    if not dense_input and repaired is None and not valid(info) and info['closed'] and info['topology_valid'] \
-            and info['boundary_loops'] == 0 and info['components'] > 1 and info['self_intersecting_faces'] > 0:
-        if info['components'] <= 32:
+    if repaired is None and info['closed'] and info['topology_valid'] and info['components'] > 1:
+        # A first collision already proves a dense assembly needs union. Enumerating
+        # all global collision pairs before inspecting its operands can be quadratic.
+        if not dense_input and info['components'] <= 32:
             repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit)
-        else:
+        elif not dense_input:
             from .solid_union import many_shell_union
             repaired, after = many_shell_union(mesh, info, mm, settings, tracker, report, emit)
+        if repaired is None:
+            from .surface_union import repair_assembly
+            repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder)
     if repaired is None:
         center = mesh.computeBoundingBox().center()
         centered = mm.Mesh(mesh)
@@ -1915,6 +1948,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                   if dense_input else 'После локального ремонта остались повреждения; выполнено воксельное восстановление.')
     elif report['algorithm'] == 'local_cut_and_fill':
         reason = 'Самопересечения устранены локально методом CutAndFill, без вокселизации модели.'
+    elif report['algorithm'] == 'surface_solid_union':
+        reason = 'Повреждённые оболочки обработаны поверхностным решателем. Объединение проверено по исходной форме.'
     elif report['algorithm'] == 'grouped_solid_union':
         reason = 'Замкнутые оболочки сборки объединены с проверкой объёма и поверхности.'
     elif report['algorithm'] == 'solid_union' and report.get('union_attempt', {}).get('accepted'):
@@ -1992,6 +2027,17 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         final = finish_planar_faces(repaired, final, mm, settings, tracker, report, emit, shape_reference)
         if final is not before_planar and array_output is None:
             fallbacks.append((before_planar, before_planar_info, 'planar_finish'))
+    if report['algorithm'] == 'surface_solid_union' and final is not repaired:
+        from .surface_union import surface_fidelity
+        fidelity = surface_fidelity(reference, final, mm, settings.quality_mm, report['acceleration'])
+        report['surface_union']['after_reduction'] = fidelity
+        if not fidelity['accepted']:
+            final, report['after'] = repaired, after
+            fallbacks.clear()
+            for name in ('simplification', 'planar_finish'):
+                if report.get(name, {}).get('accepted'):
+                    report[name].update(accepted=False, reason='union_exterior_tolerance', after=after['triangles'])
+            emit('Сохранена проверенная сетка до упрощения по допуску наружной поверхности.')
     if (report['algorithm'] == 'sparse_openvdb_winding' and not settings.strict_tolerance
             and final is not repaired and final.topology.numValidFaces() < DENSE_MESH_FACES
             and reference.topology.numValidFaces() < DENSE_MESH_FACES):

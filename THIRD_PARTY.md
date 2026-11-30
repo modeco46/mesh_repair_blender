@@ -8,8 +8,12 @@
   [Лицензия BSD-3-Clause](https://numpy.org/doc/stable/license.html).
 - **SciPy 1.16.3** — нативные разреженные графы согласования ориентации.
   [Лицензия BSD-3-Clause](https://github.com/scipy/scipy/blob/v1.16.3/LICENSE.txt).
+- **libigl 2.6.3 и модуль CGAL** — точные пересечения треугольников и построение наружной
+  поверхности. Автономная программа `surface_solver.py` обменивается с рабочим процессом массивами NPY.
+  Исходный код программы и уведомления MPL-2.0 и GPL-3.0 входят в ZIP.
+  [Исходники привязок](https://github.com/libigl/libigl-python-bindings) · [Исходники libigl](https://github.com/libigl/libigl) · [Условия CGAL](https://www.cgal.org/license.html).
 - **Blender 5.3 / Python 3.13** — хост, UI, сцена и отображение результата.
   Blender распространяется по GPL; Python — по Python Software Foundation License.
 
-Release ZIP включает бинарные пакеты MeshLib, NumPy и SciPy для конкретной платформы. При распространении
+Release ZIP включает бинарные пакеты MeshLib, NumPy, SciPy и модуля libigl/CGAL для конкретной платформы. При распространении
 сборок необходимо сохранять уведомления и соблюдать условия всех поставляемых компонентов.

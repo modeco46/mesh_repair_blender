@@ -58,7 +58,8 @@ def prepare_reduction(mesh, mm, *, components=None):
 
 
 def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve_planar_corners=False,
-                      checkpoint=None, prepared=None, endpoint_only=False, single_pass=False, frozen_points=None):
+                      checkpoint=None, prepared=None, endpoint_only=False, single_pass=False, frozen_points=None,
+                      target_faces=None):
     from meshlib import mrmeshnumpy as mn
     prepared = prepare_reduction(mesh, mm) if prepared is None else prepared
     if prepared['candidate'] is None:
@@ -80,6 +81,8 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         # The SDK's maxError is an estimate. Acceptance is decided by the
         # independent distance check on the candidate in memory.
         params.maxError = settings.quality_mm * error_scale
+        if target_faces is not None:
+            params.maxDeletedFaces = max(0, before-target_faces)
         params.maxAngleChange = -1  # this property controls edge FLIPS, not coplanarity
         params.tinyEdgeLength = 0
         params.optimizeVertexPos = kind != 'coplanar' and not endpoint_only

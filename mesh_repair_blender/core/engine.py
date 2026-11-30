@@ -1387,9 +1387,12 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         # Start with existing vertices. Typically a voxel surface loses most
         # faces in this step. Only a rejected seed permits one dense retry.
         seeds = ((.15625, 'dense_seed'), (.04, 'conservative_seed'))
-        source = report.get('before', {})
+        # An STL can load as many pieces and become one body after welding.
+        # Compare to the actual surface submitted to the winding reconstruction.
+        source = report.get('after_hole_filling') or report.get('before', {})
         if (report.get('algorithm') == 'sparse_openvdb_winding' and source.get('components') == 1
-                and original['triangles'] >= 20_000_000 and original['triangles'] >= 40*source['triangles']):
+                and original['components'] == 1 and original['triangles'] >= 4*OUTPUT_FACE_BUDGET
+                and original['triangles'] >= 40*source['triangles']):
             seeds = tuple(reversed(seeds))
         for factor, phase in seeds:
             candidate, info, item = propose(factor, phase)

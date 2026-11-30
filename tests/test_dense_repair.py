@@ -178,6 +178,22 @@ def test_dense_seed_near_budget_stops_after_measured_acceptance(monkeypatch):
     assert summary['search_stop'] == 'dense_seed_near_budget'
 
 
+@pytest.mark.parametrize(('prepared_bodies', 'first_scale'), [(1, .04), (2, .15625)])
+def test_large_winding_expansion_uses_welded_body_count(monkeypatch, prepared_bodies, first_scale):
+    original, compact = cube(.1), cube()
+    size = original.topology.numValidFaces()
+    monkeypatch.setattr(engine, 'DENSE_MESH_FACES', 32)
+    monkeypatch.setattr(engine, 'OUTPUT_FACE_BUDGET', size//4)
+    monkeypatch.setattr(reduction, 'propose_reduction', lambda *args, **kw: (compact, [{}]))
+    monkeypatch.setattr(reduction, 'measured_distance', lambda *args: .018)
+    report = {'algorithm': 'sparse_openvdb_winding', 'after': diagnostics(original, mm),
+              'before': {'components': 24, 'triangles': 24},
+              'after_hole_filling': {'components': prepared_bodies, 'triangles': 24}, 'steps': [], 'warnings': []}
+    engine.simplify_attempts(original, None, mm, Settings(.02, simplify_curved=True),
+                             Progress(lambda _: None), report, lambda _: None, None)
+    assert report['simplification']['attempts'][0]['error_scale'] == first_scale
+
+
 def test_many_existing_intersections_use_safe_caps_once(tmp_path, monkeypatch):
     from mesh_repair_blender.core import holes
     source = cube()

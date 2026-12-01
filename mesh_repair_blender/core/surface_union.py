@@ -81,10 +81,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
         shell_sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)))
         with tempfile.TemporaryDirectory(prefix='contacts-', dir=folder) as temp:
             path = Path(temp)/'contacts.stl'
-            stable, item['before_stl'] = _stl_connectivity(mesh, path, mm, info, shell_sizes)
-            if stable:
-                item['reason'] = 'already_stable'
-                return mesh, info
+            item['initial_stl_matches_indexed'], item['before_stl'] = _stl_connectivity(mesh, path, mm, info, shell_sizes)
             if count > 8192:
                 raise ValueError('Область соприкосновения слишком велика для локальной правки.')
             # Pull each coincident vertex into its own incident fan. Roll back
@@ -95,12 +92,32 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             relax.limitNearInitial, relax.maxInitialDist = True, settings.quality_mm*.004
             mm.relax(candidate, relax)
             hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
-            if 0 < hits.count() <= 64:
+            if hits.count() > 64:
+                raise ValueError('Разведение контактов создало пересечения.')
+            if hits.count():
                 for v in mm.getIncidentVerts(candidate.topology, hits) & contacts:
                     candidate.points[v] = mesh.points[v]
                 candidate.invalidateCaches()
-                hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
-            if hits.count():
+            # Blender's STL importer welds every identical coordinate, even
+            # when MeshLib has inferred the original vertex fans on reload.
+            remaining = mm.findCloseVertices(candidate, 0.)
+            item['float32_adjustments'] = remaining.count()
+            if remaining.count() > 64:
+                raise ValueError('Осталось слишком много совпадающих вершин.')
+            if remaining.count():
+                moves = []
+                for v in remaining:
+                    point = np.asarray(list(candidate.points[v]), dtype=np.float32)
+                    center = np.mean([list(candidate.destPnt(edge)) for edge in mm.orgRing(candidate.topology, v)], axis=0)
+                    toward = np.where(center > point, np.float32(np.inf),
+                                      np.where(center < point, np.float32(-np.inf), point))
+                    moves.append((v, mm.Vector3f(*np.nextafter(point, toward))))
+                for v, point in moves:
+                    candidate.points[v] = point
+                candidate.invalidateCaches()
+                if mm.findCloseVertices(candidate, 0.).count():
+                    raise ValueError('Сохранились совпадающие координаты при записи в STL.')
+            if (hits.count() or remaining.count()) and mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)).count():
                 raise ValueError('Разведение контактов создало пересечения.')
             proof = item['displacement'] = vertex_displacement_bound(mesh, candidate, settings.quality_mm*.01)
             if not proof['verified'] or any(mm.dot(mesh.dirDblArea(f), candidate.dirDblArea(f)) <= 0

@@ -157,6 +157,18 @@ def check_folded_assembly(addon):
     info = report['after']
     assert info['closed'] and info['self_intersecting_faces'] == info['boundary_loops'] == 0
     assert report['source_deviation']['vertices_over_quality'] == 0
+    bpy.ops.object.select_all(action='DESELECT')
+    runtime.result_object.select_set(True)
+    bpy.context.view_layer.objects.active = runtime.result_object
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder)/'surface.stl')
+        assert bpy.ops.wm.stl_export(filepath=path, export_selected_objects=True) == {'FINISHED'}
+        assert bpy.ops.wm.stl_import(filepath=path) == {'FINISHED'}
+    reloaded = bpy.context.object.data
+    assert len(reloaded.vertices) == info['vertices'] and len(reloaded.polygons) == info['triangles']
+    edge_ids = np.empty(len(reloaded.loops), np.int32)
+    reloaded.loops.foreach_get('edge_index', edge_ids)
+    assert np.all(np.bincount(edge_ids, minlength=len(reloaded.edges)) == 2)
     print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
 
 

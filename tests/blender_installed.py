@@ -172,7 +172,7 @@ def check_folded_assembly(addon):
     print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
 
 
-def check_extruded_backs(addon):
+def check_extruded_backs(addon, *, tilted=False):
     bpy.ops.object.select_all(action='DESELECT')
     # The middle solid protrudes from the plate, but its bent bottom is buried.
     # A separate raised foot verifies that a global cap cannot bridge the gap.
@@ -187,6 +187,9 @@ def check_extruded_backs(addon):
         data.from_pydata(coords, [], faces)
         obj = bpy.data.objects.new(name, data)
         bpy.context.collection.objects.link(obj)
+        if tilted:
+            from mathutils import Matrix
+            obj.matrix_world = Matrix.Rotation(.49, 4, 'X') @ Matrix.Rotation(-.37, 4, 'Y')
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
     settings = bpy.context.scene.mesh_repair_settings
@@ -212,7 +215,8 @@ def check_extruded_backs(addon):
     edge_indices = np.empty(len(reloaded.loops), dtype=np.int32)
     reloaded.loops.foreach_get('edge_index', edge_indices)
     assert np.all(np.bincount(edge_indices, minlength=len(reloaded.edges)) == 2)
-    print('INSTALLED_RELIEF_BACKS_OK', info['components'], info['signed_volume_mm3'], info['triangles'])
+    print('INSTALLED_RELIEF_BACKS_OK', 'tilted' if tilted else 'level', info['components'],
+          info['signed_volume_mm3'], info['triangles'])
 
 
 def check_single_shell(addon):
@@ -315,6 +319,7 @@ def main():
     check_folded_assembly(addon)
     check_single_shell(addon)
     check_extruded_backs(addon)
+    check_extruded_backs(addon, tilted=True)
 
 
 if __name__ == "__main__":

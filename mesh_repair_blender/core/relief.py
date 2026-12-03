@@ -11,7 +11,7 @@ import numpy as np
 from scipy.sparse.csgraph import connected_components
 
 from .holes import fill_planar_group
-from .surface_union import _exact, run_solver, surface_fidelity
+from .surface_union import _condition_operand, _exact, run_solver, surface_fidelity
 
 
 def _rims(part, mm, edge_budget):
@@ -145,8 +145,43 @@ def _combine(parts, mm):
     return assembly
 
 
+def _repair_boolean_contacts(source, mesh, info, mm, settings, tracker, audit, acceleration, deadline):
+    from .engine import diagnostics, repair_reconstruction_intersections, same_closed_surface_topology, valid
+    for condition in (False, True):
+        candidate, check = mesh, info
+        if condition:
+            if settings.strict_tolerance or time.monotonic() >= deadline:
+                break
+            # Nearly coplanar caps can form sub-float triangles along the
+            # Boolean seam. Collapse short edges only around the original hits.
+            region = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh))
+            mm.expand(mesh.topology, region, 4)
+            item = audit['seam_conditioning'] = {'region_faces': region.count()}
+            candidate, measured = _condition_operand(mesh, mm, settings.quality_mm, region=region)
+            item['measured_distance_mm'] = measured
+            if measured is None:
+                break
+            check = diagnostics(candidate, mm)
+            item['intersecting_faces'] = check['self_intersecting_faces']
+            if check['self_intersecting_faces'] >= info['self_intersecting_faces']:
+                break
+        else:
+            item = audit
+        if check['self_intersecting_faces']:
+            edits = {'warnings': [], 'acceleration': acceleration}
+            candidate, check = repair_reconstruction_intersections(candidate, check, mm, settings, tracker,
+                edits, lambda _: None, stage='Исправление пересечений после Boolean')
+            item['rounding_repair'] = edits['reconstruction_local_repair']
+        if valid(check) and same_closed_surface_topology(info, check):
+            proof = item['fidelity'] = surface_fidelity(source, candidate, mm, settings.quality_mm, acceleration)
+            if proof['accepted']:
+                audit['fidelity'] = proof
+                return candidate, check
+    return mesh, info
+
+
 def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
-    from .engine import clean_json, diagnostics, repair_reconstruction_intersections, same_closed_surface_topology, valid
+    from .engine import clean_json, diagnostics, valid
     n = info['components']
     if (not 0 < info['boundary_loops'] <= 256 or n > 128 or not info['topology_valid']
             or n*((info['triangles']+7)//8) > 128*1024**2 or settings.request_voxel_fallback):
@@ -241,13 +276,8 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
         if overlaps and after['closed'] and after['topology_valid'] and 0 < after['self_intersecting_faces'] <= 256:
             # Exact intersections closer than a float32 ULP can coincide in
             # Blender coordinates. Bound any local repair and keep all handles.
-            rounded = after
-            edits = {'warnings': [], 'acceleration': report['acceleration']}
-            result, after = repair_reconstruction_intersections(result, rounded, mm, settings, tracker,
-                edits, lambda _: None, stage='Исправление пересечений после Boolean')
-            audit['rounding_repair'] = edits['reconstruction_local_repair']
-            if not same_closed_surface_topology(rounded, after):
-                raise ValueError('Локальная правка изменила связность объединённого тела.')
+            result, after = _repair_boolean_contacts(assembly, result, after, mm, settings, tracker, audit,
+                                                     report['acceleration'], deadline)
         if not valid(after):
             audit['candidate'] = after
             raise ValueError('Объединение оснований не прошло проверку замкнутости и пересечений.')
@@ -255,8 +285,9 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             slack = 5e-5*sum(volumes)
             if not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
                 raise ValueError('Объём результата расходится с объёмами тел.')
-            fidelity = audit['fidelity'] = surface_fidelity(assembly, result, mm, settings.quality_mm, report['acceleration'])
-            if not fidelity['accepted']:
+            if 'fidelity' not in audit:
+                audit['fidelity'] = surface_fidelity(assembly, result, mm, settings.quality_mm, report['acceleration'])
+            if not audit['fidelity']['accepted']:
                 raise ValueError('Объединение рельефа вышло за допуск.')
             report['surface_union'] = {'accepted': True, 'method': 'relief_winding_union', 'components': n}
         report['algorithm'] = 'surface_solid_union' if overlaps else 'surface_repair' if n == 1 else 'closed_components_preserved'

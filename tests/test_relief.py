@@ -107,6 +107,23 @@ def test_packed_face_provenance_survives_unused_face_slots(tmp_path):
         surface_union._exact(scene, 'union', mm, tmp_path, time.monotonic()+30, interior_only_faces=regions[0])
 
 
+def test_seam_conditioning_leaves_distant_faces_intact():
+    patch = mm.makeUVSphere(1, 32, 32)
+    other = mm.Mesh(patch)
+    other.transform(mm.AffineXf3f.translation(mm.Vector3f(4, 0, 0)))
+    patch_faces = mm.FaceBitSet(patch.topology.getValidFaces())
+    patch.addMesh(other)
+    candidate, measured = surface_union._condition_operand(patch, mm, .1, region=patch_faces)
+    assert measured is not None and measured <= .05 and candidate.topology.numValidFaces() < patch.topology.numValidFaces()
+    regions = mm.MeshComponents.getAllComponents(mm.MeshPart(candidate))
+    assert len(regions) == 2
+    untouched, = [candidate.cloneRegion(r) for r in regions if candidate.computeBoundingBox(r).min.x > 2.]
+    def triangle_coordinates(mesh):
+        points = mn.getNumpyVerts(mesh)
+        return sorted(tuple(sorted(map(tuple, tri))) for tri in points[mn.getNumpyFaces(mesh.topology)])
+    assert triangle_coordinates(untouched) == triangle_coordinates(other)
+
+
 @pytest.mark.parametrize('size', [1., 5.])
 def test_extreme_open_grid_stops_before_any_winding_probe(size):
     mesh = open_prism(rectangle(0, 0, size, size), 0, size, bottom_heights=[0, 0, .5, 0])

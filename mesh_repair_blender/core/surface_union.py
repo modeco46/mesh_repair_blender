@@ -235,10 +235,12 @@ def _clean(mesh, mm, settings, tracker, audit):
     return mesh, info
 
 
-def _condition_operand(part, mm, q):
+def _condition_operand(part, mm, q, *, region=None):
     from .engine import same_closed_surface_topology, topology_info
     candidate = mm.Mesh(part)
     params = mm.DecimateSettings()
+    if region is not None:
+        params.region = region
     params.optimizeVertexPos = False
     params.maxError, params.tinyEdgeLength = .1*q, .025*q
     params.angleWeightedDistToPlane, params.stabilizer, params.maxAngleChange = True, 1e-6, -1

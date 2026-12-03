@@ -67,6 +67,46 @@ def _stl_connectivity(mesh, filename, mm, expected, shell_sizes):
     return matches, info
 
 
+def _contact_faces_preserved(before, after, faces, mm):
+    for face in faces:
+        old, new = before.dirDblArea(face), after.dirDblArea(face)
+        # A triangle collapsed by float32 rounding has no original normal.
+        # Its indexed winding is fixed; require it to open to nonzero area.
+        if old.lengthSq() == 0:
+            if new.lengthSq() == 0:
+                return False
+        elif mm.dot(old, new) <= 0:
+            return False
+    return True
+
+
+def _separate_rounded_contacts(mesh, candidate, remaining, affected, mm):
+    # Two coincident fans can round toward the same float even after relaxation.
+    # Try adjacent floats on a single axis. Only the few remaining points move.
+    groups = {}
+    for vertex in remaining:
+        groups.setdefault(tuple(candidate.points[vertex]), []).append(vertex)
+    trial = mm.Mesh(candidate)
+    deadline = time.monotonic()+3.
+    for axis in range(3):
+        for toward in (np.float32(-np.inf), np.float32(np.inf)):
+            for reverse in (False, True):
+                if time.monotonic() >= deadline:
+                    raise ValueError('Исчерпан бюджет проверки точек касания STL.')
+                for position, vertices in groups.items():
+                    point = np.asarray(position, dtype=np.float32)
+                    order = reversed(vertices) if reverse else vertices
+                    for vertex in order:
+                        trial.points[vertex] = mm.Vector3f(*point)
+                        point[axis] = np.nextafter(point[axis], toward)
+                trial.invalidateCaches()
+                if (_contact_faces_preserved(mesh, trial, affected, mm)
+                        and not mm.findSelfCollidingTriangles(mm.MeshPart(trial), outCollidingPairs=None)
+                        and not mm.findCloseVertices(trial, 0.).count()):
+                    return trial
+    raise ValueError('Сохранились совпадающие координаты при записи в STL.')
+
+
 def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, folder):
     """Keep indexed connectivity across STL export at zero-width Boolean contacts."""
     from .reduction import vertex_displacement_bound
@@ -104,6 +144,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             item['float32_adjustments'] = remaining.count()
             if remaining.count() > 64:
                 raise ValueError('Осталось слишком много совпадающих вершин.')
+            affected = mm.getIncidentFaces(mesh.topology, contacts)
             if remaining.count():
                 moves = []
                 for v in remaining:
@@ -115,13 +156,14 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
                 for v, point in moves:
                     candidate.points[v] = point
                 candidate.invalidateCaches()
-                if mm.findCloseVertices(candidate, 0.).count():
-                    raise ValueError('Сохранились совпадающие координаты при записи в STL.')
+                coincident = mm.findCloseVertices(candidate, 0.)
+                if coincident.count():
+                    item['adjacent_float_vertices'] = coincident.count()
+                    candidate = _separate_rounded_contacts(mesh, candidate, coincident, affected, mm)
             if (hits.count() or remaining.count()) and mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)).count():
                 raise ValueError('Разведение контактов создало пересечения.')
             proof = item['displacement'] = vertex_displacement_bound(mesh, candidate, settings.quality_mm*.01)
-            if not proof['verified'] or any(mm.dot(mesh.dirDblArea(f), candidate.dirDblArea(f)) <= 0
-                    for f in mm.getIncidentFaces(mesh.topology, contacts)):
+            if not proof['verified'] or not _contact_faces_preserved(mesh, candidate, affected, mm):
                 raise ValueError('Не подтверждены смещение и ориентация граней.')
             stable, item['after_stl'] = _stl_connectivity(candidate, path, mm, info, shell_sizes)
             if not stable:
@@ -198,12 +240,35 @@ def _condition_operand(part, mm, q):
     return part, None
 
 
+def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadline, multiple):
+    # Positive-winding union can produce sub-float slivers in a folded solid.
+    # Its exterior facets are a second representation of this operand. Keep the
+    # other operands untouched and verify the rebuilt assembly against the source.
+    if not settings.strict_tolerance:
+        part, operand['conditioning_distance_mm'] = _condition_operand(part, mm, settings.quality_mm)
+    operand['attempts'] = []
+    for operation in (('union', 'exterior') if multiple else ('union',)):
+        item = {'operation': operation}
+        operand['attempts'].append(item)
+        try:
+            candidate = _exact(part, operation, mm, folder, deadline)
+            candidate, info = _clean(candidate, mm, settings, tracker, audit)
+        except (RuntimeError, ValueError) as exc:
+            item.update(accepted=False, reason=str(exc))
+            if operation == 'union' and multiple:
+                continue
+            raise
+        item['accepted'] = True
+        return candidate, info
+
+
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
     from .engine import clean_json, valid
     started = time.monotonic()
-    deadline = started + settings.union_max_seconds
+    seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
+    deadline = started + seconds
     item = report['surface_union'] = {'accepted': False, 'components': info['components'], 'attempts': [],
-                                      'operands': [], 'acceleration': report['acceleration']}
+                                      'operands': [], 'time_budget_seconds': seconds, 'acceleration': report['acceleration']}
     # MeshLib represents each region with a face bitset. Bound their combined storage.
     if info['components'] * ((info['triangles']+7)//8) > 128*1024**2 or settings.union_max_seconds <= 0:
         item['reason'] = 'assembly_work_budget'
@@ -213,6 +278,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
     volumes = [abs(mesh.volume(region)) for region in regions]
     for route in ('repair_operands', 'exterior_arrangement'):
         parts = []
+        after = None
         attempt = {'method': route, 'accepted': False}
         item['attempts'].append(attempt)
         try:
@@ -220,30 +286,38 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
                 raise TimeoutError('Исчерпан бюджет времени поверхностного объединения.')
             if route == 'repair_operands':
                 for region in regions:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Исчерпан бюджет времени поверхностного ремонта.')
                     part = mesh.cloneRegion(region)
                     if not part.topology.isClosed() or part.volume() == 0:
                         raise ValueError('Оболочка не ограничивает объём.')
                     if part.volume() < 0:
                         part.topology.flipOrientation()
-                    damage = mm.findSelfCollidingTrianglesBS(mm.MeshPart(part)).count()
+                    damage = info.get('self_intersecting_faces') if len(regions) == 1 else None
+                    if damage is None:
+                        damage = mm.findSelfCollidingTrianglesBS(mm.MeshPart(part)).count()
                     operand = {'triangles': region.count(), 'self_intersecting_faces': damage}
                     item['operands'].append(operand)
                     if damage:
                         tracker.update(34, 'Исправление повреждённой оболочки')
-                        if not settings.strict_tolerance:
-                            part, operand['conditioning_distance_mm'] = _condition_operand(part, mm, settings.quality_mm)
-                        part = _exact(part, 'union', mm, folder, deadline)
-                        part, _ = _clean(part, mm, settings, tracker, item)
+                        part, checked = _repair_operand(part, mm, settings, tracker, item, operand, folder,
+                                                        deadline, len(regions) > 1)
+                        if len(regions) == 1:
+                            after = checked
                     parts.append(part)
-                tracker.update(40, 'Булево объединение исправленных тел')
-                params = mm.UniteManyMeshesParams()
-                params.mergeOnFail = params.forceCut = params.useRandomShifts = False
-                params.progressCb = lambda _: time.monotonic() < deadline
-                candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
+                if len(parts) == 1:
+                    candidate = parts[0]
+                else:
+                    tracker.update(40, 'Булево объединение исправленных тел')
+                    params = mm.UniteManyMeshesParams()
+                    params.mergeOnFail = params.forceCut = params.useRandomShifts = False
+                    params.progressCb = lambda _: time.monotonic() < deadline
+                    candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
                 candidate = _exact(mesh, 'exterior', mm, folder, deadline)
-            candidate, after = _clean(candidate, mm, settings, tracker, item)
+            if after is None:
+                candidate, after = _clean(candidate, mm, settings, tracker, item)
             slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
             if not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')

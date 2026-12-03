@@ -183,9 +183,21 @@ def test_large_closed_gpu_band_uses_matched_probes_and_rechecks_fine_mesh(monkey
 
     monkeypatch.setattr(winding, 'winding_slabs', device)
     report = {'warnings': []}
-    out = engine.sparse_repair(mesh, mm, Settings(q, restore_sharp_edges=False),
+    out = engine.sparse_repair(mesh, mm, Settings(q, restore_sharp_edges=False, request_voxel_fallback=True),
                                Progress(lambda _: None), report, lambda _: None)
     route = report['closed_band_selection']
     assert route['selected'] == 'cuda' and all(p['probe_matched'] for p in route['probes']), route
     assert ('fine_fallback' in route) == wrong_volume
     assert valid(diagnostics(out, mm)) and abs(out.volume()-mesh.volume()) < .015
+
+
+def test_relaxed_probe_budget_is_only_for_equivalent_closed_surfaces():
+    from mesh_repair_blender.core.winding import compare_probe_surfaces
+    body = mm.makeCube()
+    shifted = mm.Mesh(body)
+    shifted.transform(mm.AffineXf3f.translation(mm.Vector3f(.00013, 0, 0)))
+    assert not compare_probe_surfaces(body, shifted, mm, .12, .005)['probe_matched']
+    assert compare_probe_surfaces(body, shifted, mm, .12, .005, closed_cuda=True)['probe_matched']
+    assert not compare_probe_surfaces(body, shifted, mm, .072, .002, closed_cuda=True)['probe_matched']
+    body.topology.deleteFace(mm.FaceId(0))
+    assert not compare_probe_surfaces(body, body, mm, .12, .005, closed_cuda=True)['probe_matched']

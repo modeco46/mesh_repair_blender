@@ -15,6 +15,7 @@ TIMING_PROBE_MIN_CELLS = 30_000_000
 DENSE_MESH_FACES = 1_000_000
 MAX_SIMPLIFICATION_VOLUME_CHANGE = .02
 OUTPUT_FACE_BUDGET = 5_000_000
+CLOSED_VDB_TRIAL_SECONDS = 45.
 
 
 @dataclass(frozen=True)
@@ -34,9 +35,11 @@ class Settings:
     sharpening_fallback_max_seconds: float = 120.0
     union_max_seconds: float = 240.0
     voxel_warn_seconds: float = 600.0
-    voxel_max_cells: float = 6e9  # Warning threshold; streamed grids are not resident in full.
+    voxel_max_cells: float = 6e9  # Warn for open surfaces; offer explicit fallback for closed solids.
     # Full-field retries are opt-in: CUDA kernels may not call back for minutes.
     accurate_winding_max_seconds: float = 0.0
+    # A one-run request from the costly-fallback button, also available to CLI callers.
+    request_voxel_fallback: bool = False
 
     def validate(self):
         if not math.isfinite(self.quality_mm) or not .001 <= self.quality_mm <= .5:
@@ -57,13 +60,24 @@ class Settings:
             raise ValueError('Некорректный предел времени уточнения winding.')
 
 
-class SharpeningRetryRequired(RuntimeError):
-    """A costly retry needs one user click; retain the diagnostic report."""
-    def __init__(self, report):
+class RepairRetryRequired(RuntimeError):
+    def __init__(self, report, message):
         self.report = report
+        super().__init__(message)
+
+
+class SharpeningRetryRequired(RepairRetryRequired):
+    """A costly retry needs one user click; retain the diagnostic report."""
+    status = 'retry_without_sharpening'
+
+    def __init__(self, report):
         seconds = report['sharpening']['fallback']['estimated_seconds']
-        super().__init__(f'Полный результат Sharpening невалиден. Оценка повтора: {seconds:.0f} с. '
+        super().__init__(report, f'Полный результат Sharpening невалиден. Оценка повтора: {seconds:.0f} с. '
                          'Нажмите «Повторить без Sharpening».')
+
+
+class VoxelFallbackRequired(RepairRetryRequired):
+    status = 'voxel_fallback_available'
 
 
 class Progress:
@@ -331,10 +345,13 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
     q = settings.quality_mm
     params = mm.OffsetParameters()
     params.voxelSize, params.signDetectionMode = q, mm.SignDetectionMode.OpenVDB
-    params.callBack = tracker.callback(42, 62, 'Воксельный ремеш OpenVDB')
+    update = tracker.callback(42, 62, 'Воксельный ремеш OpenVDB')
+    deadline = time.monotonic()+CLOSED_VDB_TRIAL_SECONDS
+    params.callBack = lambda percent: time.monotonic() < deadline and update(percent)
     closing = .35*q
     item = {'backend': 'openvdb_closed_level_set', 'compute_device': 'cpu_native_parallel', 'closing_offset_mm': closing,
-            'probe': False, 'timing': False, 'sharpening': False, 'voxel_size_mm': q, 'accepted': False}
+            'probe': False, 'timing': False, 'sharpening': False, 'voxel_size_mm': q, 'accepted': False,
+            'construction_budget_seconds': CLOSED_VDB_TRIAL_SECONDS}
     report['voxel_passes'].append(item)
     tracker.checkpoint({'voxel_pass': dict(item)})
     started = time.monotonic()
@@ -376,12 +393,17 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
                                         probe_skipped='closed_level_set')
         return candidate
     except (RuntimeError, MemoryError) as exc:
-        item.update(reason='level_set_failed', detail=str(exc))
+        item.update(reason='level_set_time_budget' if time.monotonic() >= deadline else 'level_set_failed',
+                    detail=str(exc))
         return None
     finally:
         item['elapsed_seconds'] = time.monotonic()-started
         emit(f"Ремеш OpenVDB: {item['elapsed_seconds']:.2f} с; " + ('принят.' if item['accepted']
              else f"отклонён [{item.get('reason')}], переход к winding с тем же шагом."))
+
+
+def _grid_dimensions(extent, step):
+    return [max(1, math.ceil(float(value)/step)+2) for value in extent]
 
 
 def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
@@ -396,13 +418,13 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     extent = bbox.max - bbox.min
 
     def grid_for(step):
-        return [max(1, int(math.ceil(float(value)/step))+2) for value in (extent.x, extent.y, extent.z)]
+        return _grid_dimensions(extent, step)
 
     grid = grid_for(settings.quality_mm)
     if max(grid) >= 2**31 or math.prod(grid) >= 2**63:
         raise RuntimeError('Размеры воксельной сетки выходят за диапазон индексов MeshLib. '
                            'Проверьте масштаб модели и допуск в миллиметрах.')
-    cells = float(grid[0])*grid[1]*grid[2]
+    cells = math.prod(grid)
     report['voxel_estimate'] = {'triangles': estimate, 'method': 'bbox_cells_timed_probe',
                               'grid': grid, 'cells': cells, 'estimated_seconds': None,
                               'storage': 'streamed_layers' if cells > DENSE_WINDING_VOXEL_LIMIT else 'openvdb',
@@ -416,17 +438,30 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         report['warnings'].append(message)
         emit(message)
     report['voxel_passes'] = []
+    closed = mesh.topology.isClosed()
+    costly_closed = closed and (cells > settings.voxel_max_cells or 2*estimate > OUTPUT_FACE_BUDGET)
+    if costly_closed:
+        budget = report['voxel_preflight'] = {'grid_cells': cells, 'estimated_surface_faces': 2*estimate,
+                                               'explicit_fallback': settings.request_voxel_fallback}
+        tracker.checkpoint({'voxel_estimate': report['voxel_estimate'], 'voxel_preflight': budget})
+        if not settings.request_voxel_fallback:
+            message = (f'Быстрый ремонт не прошёл проверку. Воксели: {cells/1e9:.2f} млрд ячеек, '
+                       f'около {2*estimate/1e6:.1f} млн треугольников до упрощения.')
+            report.update(status='voxel_fallback_available', algorithm='surface_routes_exhausted')
+            emit(message)
+            raise VoxelFallbackRequired(report, message)
     large_source = (mesh.topology.numValidFaces() >= DENSE_MESH_FACES or 'dense_routing' in report)
     # Two triangles per voxel-sized surface square already make a dense
     # isosurface even when the damaged input itself has only tens of thousands.
     dense_surface = large_source or 2*estimate >= DENSE_MESH_FACES
-    closed = mesh.topology.isClosed()
     # These rims crossed another wall when smoothed. The winding sign can
     # distinguish the resulting folded surface after the fixed-rim cap closes it.
     folded_rims = closed and any(h.get('method') == 'fixed_rim_triangulation'
                                  for h in report.get('hole_filling', {}).get('details', []))
-    giant_closed = closed and not folded_rims and not settings.restore_sharp_edges and estimate > OUTPUT_FACE_BUDGET
-    if (dense_surface and not folded_rims and not settings.restore_sharp_edges and closed and
+    giant_closed = costly_closed and not folded_rims and not settings.restore_sharp_edges
+    # For an explicitly requested giant grid, run just the calibrated winding
+    # route: a coarse VDB genus match cannot predict fine-resolution drift.
+    if (dense_surface and not costly_closed and not folded_rims and not settings.restore_sharp_edges and closed and
             mm.MeshComponents.getNumComponents(mm.MeshPart(mesh)) == 1):
         checked = report.get('after_hole_filling', {})
         crossing = checked.get('has_self_intersection')
@@ -434,32 +469,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
             count = checked.get('self_intersecting_faces')
             crossing = count > 0 if count is not None else mm.findSelfCollidingTriangles(
                 mm.MeshPart(mesh), outCollidingPairs=None)
-        attempt_direct = crossing
-        if crossing and giant_closed:
-            factor = max(2, math.ceil(math.sqrt(estimate/200_000)))
-            probe_q = settings.quality_mm*factor
-            params = mm.OffsetParameters()
-            params.voxelSize, params.signDetectionMode = probe_q, mm.SignDetectionMode.OpenVDB
-            probe_info = report['closed_level_set_probe'] = {'step_mm': probe_q}
-            tracker.update(40, 'Проба топологии OpenVDB')
-            started_probe = time.monotonic()
-            try:
-                coarse = mm.doubleOffsetMesh(mm.MeshPart(mesh), .35*probe_q, -.35*probe_q, params)
-                candidate = topology_info(coarse, mm)
-                del coarse
-                original = {'components': 1, 'vertices': mesh.topology.numValidVerts(),
-                            'triangles': mesh.topology.numValidFaces()}
-                attempt_direct = (candidate['closed'] and candidate['topology_valid'] and
-                                  same_closed_surface_topology(original, candidate))
-                probe_info['surface'] = candidate
-            except (RuntimeError, MemoryError) as exc:
-                attempt_direct = False
-                probe_info['error'] = str(exc)
-            probe_info.update(run_fine=attempt_direct, elapsed_seconds=time.monotonic()-started_probe)
-            if not attempt_direct:
-                emit('Контрольная проба OpenVDB отклонена. Переход к winding с выбранным шагом.')
-            tracker.checkpoint({'closed_level_set_probe': probe_info})
-        if attempt_direct:
+        if crossing:
             direct = try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
             if direct is not None:
                 return direct
@@ -723,7 +733,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                 closed_gpu = True
                 try:
                     gpu_surface = reconstruct(False, step, probe=True, stage=stage)
-                    record.update(compare_probe_surfaces(cpu_surface, gpu_surface, mm, step, settings.quality_mm))
+                    record.update(compare_probe_surfaces(cpu_surface, gpu_surface, mm, step, settings.quality_mm,
+                                                         closed_cuda=not settings.strict_tolerance))
                     record['cuda_seconds'] = report['voxel_passes'][-1]['elapsed_seconds']
                     allow_gpu = bool(winding is not None and record['probe_matched'] and gpu_surface.topology.isClosed())
                     del gpu_surface
@@ -1095,7 +1106,7 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
     return best, best_info
 
 
-def local_repair(mesh, info, mm, settings, tracker, report, emit):
+def local_repair(mesh, info, mm, settings, tracker, report, emit, *, finish_residual=False):
     threshold = max(settings.local_fix_max_faces, int(info['triangles']*settings.local_fix_fraction))
     item = report['local_repair'] = {'threshold_faces': threshold, 'attempted': False, 'accepted': False}
     if not 0 < info['self_intersecting_faces'] <= threshold:
@@ -1111,7 +1122,20 @@ def local_repair(mesh, info, mm, settings, tracker, report, emit):
         candidate.pack()
         after = diagnostics(candidate, mm)
         item['after'] = after
+        if (finish_residual and after['closed'] and after['topology_valid']
+                and 0 < after['self_intersecting_faces'] < info['self_intersecting_faces']
+                and after['self_intersecting_faces'] <= 64):
+            edits = {'acceleration': report.get('acceleration'), 'warnings': []}
+            candidate, after = repair_reconstruction_intersections(candidate, after, mm, settings, tracker,
+                edits, emit, stage='Исправление остаточных пересечений после CutAndFill')
+            item.update(after=after, residual_repair=edits['reconstruction_local_repair'])
         if valid(after):
+            if info['closed']:
+                check = item['fidelity'] = level_set_distances(mesh, candidate, mm, settings.quality_mm,
+                    allow_local=not settings.strict_tolerance, acceleration=report.get('acceleration'))
+                if not check['accepted']:
+                    item['reason'] = 'local_fix_exceeds_tolerance'
+                    return None, None
             item['accepted'] = True
             from .inspection import shell_summary
             _, item['shells'] = shell_summary(candidate, mm)
@@ -1663,7 +1687,9 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
             _publish_cli(report, target)
         return clean_json(report)
     except BaseException as exc:
-        if isinstance(exc, Exception) and not hasattr(exc, 'report'):
+        if isinstance(exc, RepairRetryRequired):
+            report.update(status=exc.status, elapsed_seconds=time.monotonic()-started)
+        elif isinstance(exc, Exception) and not hasattr(exc, 'report'):
             report.update(status='error', error=str(exc), elapsed_seconds=time.monotonic()-started)
             exc.report = clean_json(report)
         if owned:
@@ -1774,7 +1800,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.1',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1840,7 +1866,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     emit(f"После согласования: треугольников {info['triangles']:,}; оболочек {info['components']}; дыр {info['boundary_loops']}.")
     from .holes import fill_simple_holes
     before_holes = mesh
-    defer_patches = not dense_input
+    defer_patches = not dense_input and not settings.request_voxel_fallback
     local_limit = max(settings.local_fix_max_faces, int(info['triangles']*settings.local_fix_fraction))
     if defer_patches and info['boundary_loops'] and before['self_intersecting_faces'] > local_limit:
         # The original and the oriented/welded work mesh can differ. Decide
@@ -1871,11 +1897,11 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         repaired = after = None
     else:
         info = diagnostics(mesh, mm)
-        if (info['closed'] and info['components'] > 1 and info['self_intersecting_faces']
+        if (info['closed'] and info['self_intersecting_faces']
                 and not hole_report['pending_local_fix']):
             repaired = after = None
             report['local_repair'] = {'attempted': False, 'accepted': False, 'threshold_faces': local_limit,
-                                      'reason': 'closed_assembly_to_union'}
+                                      'reason': 'explicit_voxels' if settings.request_voxel_fallback else 'closed_surface_solver_first'}
         else:
             repaired, after = local_repair(mesh, info, mm, settings, tracker, report, emit)
     report['after_hole_filling'] = info
@@ -1931,17 +1957,32 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         else:
             repaired, after = mesh, info
             report['algorithm'] = 'closed_components_preserved'
-    if repaired is None and info['closed'] and info['topology_valid'] and info['components'] > 1:
+    if repaired is None and info['closed'] and info['topology_valid'] and not settings.request_voxel_fallback:
         # A first collision already proves a dense assembly needs union. Enumerating
         # all global collision pairs before inspecting its operands can be quadratic.
-        if not dense_input and info['components'] <= 32:
-            repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit)
-        elif not dense_input:
-            from .solid_union import many_shell_union
-            repaired, after = many_shell_union(mesh, info, mm, settings, tracker, report, emit)
-        if repaired is None:
+        if info['components'] > 1 and not dense_input:
+            if info['components'] <= 32:
+                repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit)
+            else:
+                from .solid_union import many_shell_union
+                repaired, after = many_shell_union(mesh, info, mm, settings, tracker, report, emit)
+        # A high-density single body can already be cheaper to remesh at q
+        # than to intersect every source triangle. Keep that bounded path.
+        compact_grid = (dense_input and info['components'] == 1
+            and math.prod(_grid_dimensions(mesh.computeBoundingBox().size(), settings.quality_mm)) <= DENSE_WINDING_VOXEL_LIMIT
+            and 2*mesh.area()/settings.quality_mm**2 <= info['triangles'])
+        if compact_grid:
+            report['dense_routing']['surface_route'] = 'compact_voxel_grid'
+        elif repaired is None:
             from .surface_union import repair_assembly
             repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder)
+            if dense_input and repaired is not None:
+                report['dense_routing'].update(needs_voxels=False, surface_route=report['algorithm'])
+                report['local_repair']['reason'] = 'closed_surface_solver_first'
+            if repaired is None and info['components'] == 1 and not dense_input and not report['local_repair']['attempted']:
+                repaired, after = local_repair(mesh, info, mm, settings, tracker, report, emit, finish_residual=True)
+                if repaired is not None:
+                    report['algorithm'] = 'local_cut_and_fill'
     if repaired is None:
         center = mesh.computeBoundingBox().center()
         centered = mm.Mesh(mesh)
@@ -1962,7 +2003,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     else:
         reason = 'Ориентация и заполнение простых дыр позволили сохранить поверхность без вокселей.'
     report['algorithm_reason'] = reason
-    shape_reference = mesh if report['algorithm'] == 'closed_openvdb_level_set' else None
+    check_local_shape = report['algorithm'] == 'local_cut_and_fill' and info['closed']
+    shape_reference = mesh if report['algorithm'] == 'closed_openvdb_level_set' or check_local_shape else None
     del mesh
     report['steps'].append({'name': 'Восстановление поверхности', 'elapsed_seconds': time.monotonic()-t,
                             'algorithm': report['algorithm'], 'reason': reason})

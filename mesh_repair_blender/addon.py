@@ -71,6 +71,7 @@ class MeshRepairRuntime(PropertyGroup):
     result_object: PointerProperty(type=bpy.types.Object, options={"SKIP_SAVE"})
     operation: StringProperty(default="", options={"SKIP_SAVE"})
     retry_available: BoolProperty(default=False, options={"SKIP_SAVE"})
+    voxel_retry_available: BoolProperty(default=False, options={"SKIP_SAVE"})
     has_result: BoolProperty(default=False, options={"SKIP_SAVE"})
     triangles_before: IntProperty(default=0, options={"SKIP_SAVE"})
     triangles_after: IntProperty(default=0, options={"SKIP_SAVE"})
@@ -93,7 +94,7 @@ def _redraw(context):
                 area.tag_redraw()
 
 
-def _settings_dict(settings, force_no_sharp=False):
+def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
     return {
         "quality_mm": settings.quality_mm,
         "collapse_coplanar": settings.collapse_coplanar,
@@ -104,6 +105,7 @@ def _settings_dict(settings, force_no_sharp=False):
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
         "disable_cuda": settings.disable_cuda,
+        "request_voxel_fallback": request_voxels,
         "temp_directory": "",
     }
 
@@ -210,6 +212,8 @@ def _update_summary(runtime, report, operation):
     else:
         before = report.get("before", {})
         after = report.get("after", report.get("reconstruction_validation", {}))
+        if not after and report.get("status") == "voxel_fallback_available":
+            before = after = report.get("after_hole_filling", before)
     runtime.triangles_before = int(before.get("triangles", 0) or 0)
     runtime.triangles_after = int(after.get("triangles", 0) or 0)
     runtime.components = int(after.get("components", 0) or 0)
@@ -267,10 +271,11 @@ def _finish_job(context, job):
             text = _store_report(job["result_name"], report)
             runtime.report_text = text.name
             _update_summary(runtime, report, job["operation"])
-        if status == "retry_without_sharpening":
-            runtime.retry_available = True
-            runtime.stage = "Нужен повтор"
-            runtime.message = result.get("message", "Повторите без Sharpening.")
+        if status in {"retry_without_sharpening", "voxel_fallback_available"}:
+            runtime.retry_available = status == "retry_without_sharpening"
+            runtime.voxel_retry_available = status == "voxel_fallback_available" or job.get("request_voxels", False)
+            runtime.stage = "Нужен повтор" if runtime.retry_available else "Дорогой воксельный ремонт"
+            runtime.message = result["message"]
             return
         if status != "ok":
             runtime.stage = "Ошибка"
@@ -317,7 +322,7 @@ def _finish_job(context, job):
         _redraw(context)
 
 
-def _begin(context, operation, operator, force_no_sharp=False):
+def _begin(context, operation, operator, force_no_sharp=False, request_voxels=False):
     global _ACTIVE
     if _ACTIVE is not None:
         operator.report({"WARNING"}, "MeshRepair уже выполняет задачу.")
@@ -331,6 +336,7 @@ def _begin(context, operation, operator, force_no_sharp=False):
     runtime.message = ""
     runtime.last_log = ""
     runtime.retry_available = False
+    runtime.voxel_retry_available = False
     if operation != "heatmap":
         runtime.has_result = False
         runtime.report_text = ""
@@ -360,6 +366,7 @@ def _begin(context, operation, operator, force_no_sharp=False):
             "diagnostics": {},
             "source_names": [obj.name for obj in context.selected_objects if obj.type == "MESH"],
             "quality_mm": settings.quality_mm,
+            "request_voxels": request_voxels,
             "hide_sources": settings.hide_sources,
         }
         active = context.view_layer.objects.active
@@ -373,7 +380,8 @@ def _begin(context, operation, operator, force_no_sharp=False):
         else:
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
-            job["settings"].write_text(json.dumps(_settings_dict(settings, force_no_sharp), indent=2), encoding="utf-8")
+            values = _settings_dict(settings, force_no_sharp, request_voxels)
+            job["settings"].write_text(json.dumps(values, indent=2), encoding="utf-8")
         log_stream = (directory / "worker.log").open("wb")
         job["log_stream"] = log_stream
         environment = os.environ.copy()
@@ -437,13 +445,14 @@ class MESH_REPAIR_OT_repair_selected(_MeshRepairModal, Operator):
     bl_options = {"REGISTER"}
 
     force_no_sharp: BoolProperty(default=False, options={"SKIP_SAVE"})
+    request_voxels: BoolProperty(default=False, options={"SKIP_SAVE", "HIDDEN"})
 
     @classmethod
     def poll(cls, context):
         return _ACTIVE is None and any(obj.type == "MESH" for obj in context.selected_objects)
 
     def execute(self, context):
-        return _begin(context, "repair", self, self.force_no_sharp)
+        return _begin(context, "repair", self, self.force_no_sharp, self.request_voxels)
 
 
 class MESH_REPAIR_OT_check_selected(_MeshRepairModal, Operator):
@@ -604,7 +613,10 @@ class MESHREPAIR_PT_panel(Panel):
             _metric(box, "Вычисления", runtime.backend)
             if runtime.warning_count:
                 _metric(box, "Предупреждения", runtime.warning_count)
-        if runtime.message and (runtime.stage.startswith("Ошибка") or runtime.retry_available):
+        if runtime.voxel_retry_available and not runtime.retry_available:
+            for line in textwrap.wrap(runtime.message, width=max(12, int((width - 30) / 7))):
+                box.label(text=line)
+        elif runtime.message and (runtime.stage.startswith("Ошибка") or runtime.retry_available):
             box.operator("mesh_repair.details", icon="INFO")
         column = layout.column()
         column.enabled = not runtime.busy
@@ -612,9 +624,11 @@ class MESHREPAIR_PT_panel(Panel):
         row = column.row()
         row.scale_y = 1.7
         row.operator("mesh_repair.repair_selected", icon="MOD_REMESH")
-        if runtime.retry_available:
-            retry = column.operator("mesh_repair.repair_selected", text="Повтор без острых рёбер", icon="FILE_REFRESH")
-            retry.force_no_sharp = True
+        if runtime.retry_available or runtime.voxel_retry_available:
+            label = "Повтор без острых рёбер" if runtime.retry_available else "Запустить воксельный ремонт"
+            retry = column.operator("mesh_repair.repair_selected", text=label, icon="FILE_REFRESH")
+            retry.force_no_sharp = runtime.retry_available
+            retry.request_voxels = runtime.voxel_retry_available
         target = _map_target(context)
         if target is not None:
             column.operator("mesh_repair.view_deviation", text="Скрыть отклонения" if heatmap.active(target)

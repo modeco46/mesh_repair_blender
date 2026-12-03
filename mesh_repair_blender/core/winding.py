@@ -103,17 +103,19 @@ def _float_view(vector, shape):
     return np.ctypeslib.as_array((ctypes.c_float*len(vector)).from_address(vector.data_pointer())).reshape(shape)
 
 
-def compare_probe_surfaces(full, band, mm, step, repair_step):
+def compare_probe_surfaces(full, band, mm, step, repair_step, *, closed_cuda=False):
     from .engine import topology_info
     reference, candidate = topology_info(full, mm), topology_info(band, mm)
     # Both projections and marching-cubes interpolation use float32. Bound
     # their numerical differences against the *requested* repair resolution.
-    limit = min(step*5e-4, repair_step*.005)
+    limit = min(step*.002, repair_step*.05) if closed_cuda else min(step*5e-4, repair_step*.005)
     result = {'probe_matched': False, 'probe_distance_limit_mm': limit,
               'full_probe_volume_mm3': reference['signed_volume_mm3'],
               'full_probe_faces': reference['triangles'], 'band_probe_faces': candidate['triangles']}
-    if not reference['triangles'] or not reference['topology_valid'] or any(
-            reference[k] != candidate[k] for k in ('components', 'boundary_loops', 'topology_valid', 'triangles', 'vertices')):
+    if closed_cuda and not (reference['closed'] and candidate['closed']):
+        return result
+    comparable = ('components', 'boundary_loops', 'topology_valid', 'triangles', 'vertices')
+    if not reference['triangles'] or not reference['topology_valid'] or any(reference[k] != candidate[k] for k in comparable):
         return result
     error = math.sqrt(mm.findMaxDistanceSq(mm.MeshPart(full), mm.MeshPart(band)))
     result.update(probe_matched=error <= limit, probe_surface_distance_mm=error)

@@ -12,6 +12,57 @@ def cube(x, width):
     return mm.makeCube(mm.Vector3f.diagonal(width), mm.Vector3f(x, 0, 0))
 
 
+def test_single_folded_shell_uses_surface_solver_before_cut_and_fill_or_voxels(tmp_path, monkeypatch):
+    sphere = mm.makeUVSphere(5., 48, 48)
+    points = mn.getNumpyVerts(sphere).copy()
+    points[np.argmax(points[:, 2])] = (0, 0, -6.5)
+    damaged = mn.meshFromFacesVerts(mn.getNumpyFaces(sphere.topology), points)
+    assert damaged.topology.isClosed() and mm.findSelfCollidingTrianglesBS(mm.MeshPart(damaged)).count()
+    source = tmp_path/'fold.stl'
+    mm.saveMesh(damaged, source)
+    monkeypatch.setattr(engine, 'local_repair', lambda *a, **kw: pytest.fail('premature CutAndFill'))
+    monkeypatch.setattr(engine, 'sparse_repair', lambda *a, **kw: pytest.fail('premature voxel fallback'))
+    report = engine.run(source, settings=engine.Settings(.05, disable_cuda=True, simplify_curved=True),
+                        work_dir=tmp_path/'job', array_output=(tmp_path/'v.npy', tmp_path/'f.npy'))
+    assert report['algorithm'] == 'surface_solid_union' and engine.valid(report['after'])
+    assert report['after']['components'] == 1 and report['source_deviation']['vertices_over_quality'] == 0
+
+
+def test_exterior_retry_repairs_only_the_failed_operand(tmp_path, monkeypatch):
+    mesh = cube(0, 2)
+    folded = cube(-.25, 1)
+    folded.points[mm.VertId(7)] = mm.Vector3f(.55, .2, -.5)
+    folded.invalidateCaches()
+    mesh.addMesh(folded)
+    original = su._exact
+    calls = []
+
+    def fail_first(part, operation, *args):
+        calls.append((operation, part.topology.numValidFaces()))
+        if operation == 'union':
+            raise ValueError('residual float32 intersections')
+        return original(part, operation, *args)
+
+    monkeypatch.setattr(su, '_exact', fail_first)
+    report = {'acceleration': {'cuda_disabled': True}}
+    result, info = su.repair_assembly(mesh, engine.diagnostics(mesh, mm), mm, engine.Settings(.02),
+        engine.Progress(lambda _: None), report, lambda _: None, tmp_path)
+    assert calls == [('union', 12), ('exterior', 12)]
+    assert result is not None and engine.valid(info) and report['surface_union']['method'] == 'repair_operands'
+
+
+def test_closed_cut_and_fill_cannot_accept_a_valid_but_displaced_mesh(monkeypatch):
+    mesh = cube(0, 1)
+    before = dict(engine.diagnostics(mesh, mm), self_intersecting_faces=3)
+    monkeypatch.setattr(mm.SelfIntersections, 'fix', lambda candidate, settings:
+        candidate.transform(mm.AffineXf3f.translation(mm.Vector3f(.1, 0, 0))))
+    report = {'steps': [], 'warnings': [], 'acceleration': {'cuda_disabled': True}}
+    result, _ = engine.local_repair(mesh, before, mm, engine.Settings(.002), engine.Progress(lambda _: None),
+                                    report, lambda _: None, finish_residual=True)
+    assert result is None and report['local_repair']['reason'] == 'local_fix_exceeds_tolerance'
+    assert not report['local_repair']['fidelity']['accepted']
+
+
 def test_standalone_exact_solver_and_timeout(tmp_path):
     mesh = cube(0, 1)
     mesh.addMesh(cube(.5, 1))
@@ -109,6 +160,29 @@ def test_stl_preserves_two_touching_bodies(tmp_path, monkeypatch, corner_only):
     assert mm.findCloseVertices(repaired, 0.).count() == 0
     if corner_only:
         assert audit['float32_adjustments'] == 2
+
+
+def test_adjacent_floats_separate_coincident_fans_and_preserve_their_edges(tmp_path):
+    solids = cube(0, 1)
+    solids.addMesh(mm.makeCube(mm.Vector3f.diagonal(1), mm.Vector3f(1, 1, 1)))
+    coincident = mm.findCloseVertices(solids, 0.)
+    assert coincident.count() == 2
+    affected = mm.getIncidentFaces(solids.topology, coincident)
+    separate = su._separate_rounded_contacts(solids, solids, coincident, affected, mm)
+    assert not mm.findCloseVertices(separate, 0.).count() and separate.topology == solids.topology
+    assert mm.findCloseVertices(solids, 0.).count() == 2
+    assert su._stl_connectivity(separate, tmp_path/'fans.stl', mm, engine.diagnostics(solids, mm), [12, 12])[0]
+
+
+def test_zero_area_boolean_triangle_may_open_but_a_real_face_may_not_flip():
+    indices = np.array([[0, 1, 2]], dtype=np.int32)
+    def triangle(y):
+        return mn.meshFromFacesVerts(indices, np.array([[0, 0, 0], [1, 0, 0], [.5, y, 0]], dtype=np.float32))
+    flat, opened, reversed_face = triangle(0), triangle(1e-5), triangle(-1e-5)
+    faces = flat.topology.getValidFaces()
+    assert su._contact_faces_preserved(flat, opened, faces, mm)
+    assert not su._contact_faces_preserved(opened, reversed_face, faces, mm)
+    assert not su._contact_faces_preserved(flat, flat, faces, mm)
 
 
 def test_budget_rescue_caps_native_edge_collapses():

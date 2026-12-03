@@ -68,7 +68,7 @@ def main(argv=None) -> int:
     args.job_dir.mkdir(parents=True, exist_ok=True)
     channel = Channel(args.progress_file)
     try:
-        from core.engine import Settings, SharpeningRetryRequired, clean_json, run
+        from core.engine import Settings, clean_json, run
 
         values = json.loads(args.settings.read_text(encoding="utf-8"))
         settings = Settings(**values)
@@ -98,17 +98,17 @@ def main(argv=None) -> int:
         return 0
     except Exception as exc:
         try:
-            from core.engine import SharpeningRetryRequired, clean_json
+            from core.engine import RepairRetryRequired, clean_json
         except Exception:
-            SharpeningRetryRequired = ()
+            RepairRetryRequired = ()
 
             def clean_json(value):
                 return value
-        if SharpeningRetryRequired and isinstance(exc, SharpeningRetryRequired):
+        if isinstance(exc, RepairRetryRequired):
             retry_report = clean_json(exc.report)
             report_path = args.job_dir.parent / "report.json"
             _atomic_json(report_path, retry_report)
-            _atomic_json(args.result_file, {"status": "retry_without_sharpening", "message": str(exc),
+            _atomic_json(args.result_file, {"status": exc.status, "message": str(exc),
                                            "report": str(report_path)})
             return 2
         trace_path = args.job_dir.parent / "worker-error.txt"

@@ -172,6 +172,49 @@ def check_folded_assembly(addon):
     print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
 
 
+def check_single_shell(addon):
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=24, radius=.6)
+    source = bpy.context.object
+    max(source.data.vertices, key=lambda v: v.co.z).co = (0, 0, -.78)
+    source.data.update()
+    bpy.context.scene.mesh_repair_settings.quality_mm = .03
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert report['algorithm'] == 'surface_solid_union' and not report.get('voxel_passes')
+    assert report['before']['self_intersecting_faces'] and report['before']['components'] == 1
+    assert report['after']['closed'] and not report['source_deviation']['vertices_over_quality']
+    assert report['after']['self_intersecting_faces'] == report['after']['boundary_loops'] == 0
+    assert runtime.result_object and len(runtime.result_object.data.polygons) == report['after']['triangles']
+    print('INSTALLED_SINGLE_SHELL_OK', report['after']['triangles'])
+
+    # Exercise the budget button with a tiny real grid. The worker uses the
+    # same settings serialization, status file and operator as a large repair.
+    bpy.ops.object.select_all(action='DESELECT')
+    source.hide_set(False)
+    source.select_set(True)
+    bpy.context.view_layer.objects.active = source
+    settings_dict = addon._settings_dict
+    def low_budget(*args, **kw):
+        return dict(settings_dict(*args, **kw), union_max_seconds=0, local_fix_max_faces=0,
+                    local_fix_fraction=0, voxel_max_cells=64)
+    addon._settings_dict = low_budget
+    try:
+        assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+        runtime, paused = finish(addon, addon._ACTIVE)
+        assert paused['status'] == 'voxel_fallback_available' and not paused['voxel_passes']
+        assert runtime.voxel_retry_available and 'ячеек' in runtime.message and not source.hide_get()
+        assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
+        runtime, resumed = finish(addon, addon._ACTIVE)
+        assert runtime.stage == 'Готово' and not runtime.voxel_retry_available, runtime.message
+        assert resumed['voxel_preflight']['explicit_fallback'] and resumed['voxel_passes']
+        assert resumed['settings']['quality_mm'] == paused['settings']['quality_mm']
+        assert resumed['after']['closed'] and resumed['after']['self_intersecting_faces'] == 0
+        assert not addon._settings_dict(bpy.context.scene.mesh_repair_settings)['request_voxel_fallback']
+        print('INSTALLED_VOXEL_FALLBACK_BUTTON_OK', resumed['after']['triangles'])
+    finally:
+        addon._settings_dict = settings_dict
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -210,7 +253,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.6.0" and report["engine_revision"] == "blender-1.6.0"
+    assert report["blender_addon_version"] == "1.6.1" and report["engine_revision"] == "blender-1.6.1"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -227,6 +270,7 @@ def main():
     check_large_repair(addon)
     check_open_relief(addon)
     check_folded_assembly(addon)
+    check_single_shell(addon)
 
 
 if __name__ == "__main__":

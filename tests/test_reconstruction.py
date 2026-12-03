@@ -44,7 +44,15 @@ def test_large_streamed_grid_is_not_rejected_by_dense_cell_count(monkeypatch):
     monkeypatch.setattr(mm, 'mcOffsetMesh', mesher)
     monkeypatch.setattr(mm, 'offsetMesh', lambda *a: pytest.fail('must use streamed backend'))
     report = {'warnings': []}
-    result = engine.sparse_repair(source, mm, Settings(.01, restore_sharp_edges=False, disable_cuda=True),
+    settings = Settings(.01, restore_sharp_edges=False, disable_cuda=True)
+    with pytest.raises(engine.VoxelFallbackRequired) as paused:
+        engine.sparse_repair(source, mm, settings, Progress(lambda _: None), report, lambda _: None)
+    assert not calls and not report['voxel_passes']
+    assert paused.value.report['voxel_preflight']['estimated_surface_faces'] > engine.OUTPUT_FACE_BUDGET
+    assert report['status'] == 'voxel_fallback_available'
+    from dataclasses import replace
+    report = {'warnings': []}
+    result = engine.sparse_repair(source, mm, replace(settings, request_voxel_fallback=True),
                                  Progress(lambda _: None), report, lambda _: None)
     estimate = report['voxel_estimate']
     assert estimate['cells'] > 6e9 and estimate['storage'] == 'streamed_layers'
@@ -153,7 +161,7 @@ def test_repair_exception_carries_partial_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine, 'sparse_repair', fail_reconstruction)
     with pytest.raises(RuntimeError, match='Результат не прошёл проверку') as failure:
-        engine.run(source, settings=Settings(.011, local_fix_max_faces=0, local_fix_fraction=0),
+        engine.run(source, settings=Settings(.011, local_fix_max_faces=0, local_fix_fraction=0, request_voxel_fallback=True),
                    work_dir=tmp_path/'job')
     report = failure.value.report
     assert report['status'] == 'error' and report['settings']['quality_mm'] == .011

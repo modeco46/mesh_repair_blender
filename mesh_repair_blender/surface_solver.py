@@ -22,7 +22,15 @@ def main(folder, operation):
     if operation == 'union':
         empty_v = np.empty((0, 3), dtype=np.float64)
         empty_f = np.empty((0, 3), dtype=np.int64)
-        points, triangles, _ = cgal.mesh_boolean(vertices, faces, empty_v, empty_f, 'union')
+        points, triangles, origins = cgal.mesh_boolean(vertices, faces, empty_v, empty_f, 'union')
+        interior_file = folder / 'interior_faces.npy'
+        if interior_file.exists():
+            interior = np.load(interior_file, allow_pickle=False)
+            if (len(origins) != len(triangles) or len(origins) == 0 or origins.min() < 0 or origins.max() >= len(faces)
+                    or interior.min() < 0 or interior.max() >= len(faces)):
+                raise ValueError('invalid_union_face_provenance')
+            if np.isin(origins, interior).any():
+                raise ValueError('interior_cap_on_boundary')
     elif operation == 'exterior':
         # Exterior facets reachable from the unbounded cell, including concavities.
         points, triangles, _, _ = cgal.outer_hull(vertices, faces)

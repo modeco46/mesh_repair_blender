@@ -172,6 +172,49 @@ def check_folded_assembly(addon):
     print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
 
 
+def check_extruded_backs(addon):
+    bpy.ops.object.select_all(action='DESELECT')
+    # The middle solid protrudes from the plate, but its bent bottom is buried.
+    # A separate raised foot verifies that a global cap cannot bridge the gap.
+    boxes = [('plate', 0., 0., 4., 3., [0.]*4, 1.),
+             ('detail', .5, .5, 1., 1., [.4, .4, .5, .4], 1.5),
+             ('foot', 5., .25, 1., 1., [.25]*4, .75)]
+    for name, x, y, w, h, bottom, top in boxes:
+        xy = [(x,y), (x+w,y), (x+w,y+h), (x,y+h)]
+        coords = [(a,b,z) for (a,b),z in zip(xy, bottom)] + [(a,b,top) for a,b in xy]
+        faces = [(4,5,6,7)] + [(i, (i+1)%4, (i+1)%4+4, i+4) for i in range(4)]
+        data = bpy.data.meshes.new(name)
+        data.from_pydata(coords, [], faces)
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.collection.objects.link(obj)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+    settings = bpy.context.scene.mesh_repair_settings
+    settings.remove_small_shells = False
+    settings.quality_mm = .001
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert runtime.stage == 'Готово', report.get('error', report.get('relief_backing'))
+    backing = report['relief_backing']
+    assert backing['accepted'] and not report.get('voxel_passes')
+    assert len(backing['details']) == 3 and all(d['method'] == 'blender_holes_fill' for d in backing['details']), backing
+    assert backing['interior_only_triangles'] == 2 and backing['interior_cap_faces_on_result'] == 0
+    info = report['after']
+    assert info['components'] == 2 and info['self_intersecting_faces'] == info['boundary_loops'] == 0
+    assert abs(info['signed_volume_mm3']-13) < 1e-5 and report['source_deviation']['vertices_over_quality'] == 0
+    assert runtime.result_object and not runtime.result_object.data.polygons[0].use_smooth
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder)/'relief.stl')
+        assert bpy.ops.wm.stl_export(filepath=path, export_selected_objects=True) == {'FINISHED'}
+        assert bpy.ops.wm.stl_import(filepath=path) == {'FINISHED'}
+    reloaded = bpy.context.object.data
+    assert len(reloaded.vertices) == info['vertices'] and len(reloaded.polygons) == info['triangles']
+    edge_indices = np.empty(len(reloaded.loops), dtype=np.int32)
+    reloaded.loops.foreach_get('edge_index', edge_indices)
+    assert np.all(np.bincount(edge_indices, minlength=len(reloaded.edges)) == 2)
+    print('INSTALLED_RELIEF_BACKS_OK', info['components'], info['signed_volume_mm3'], info['triangles'])
+
+
 def check_single_shell(addon):
     bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=24, radius=.6)
     source = bpy.context.object
@@ -253,7 +296,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.6.1" and report["engine_revision"] == "blender-1.6.1"
+    assert report["blender_addon_version"] == "1.6.2" and report["engine_revision"] == "blender-1.6.2"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -271,6 +314,7 @@ def main():
     check_open_relief(addon)
     check_folded_assembly(addon)
     check_single_shell(addon)
+    check_extruded_backs(addon)
 
 
 if __name__ == "__main__":

@@ -139,22 +139,27 @@ def cylinder(wall):
     return mn.meshFromFacesVerts(np.asarray(faces, np.int32), np.asarray(verts, np.float32))
 
 
-def test_missing_annular_end_face_restores_wall_and_preserves_bore(tmp_path):
+@pytest.mark.parametrize('tilt', [0., .53])
+def test_missing_annular_end_face_restores_wall_and_preserves_bore(tmp_path, tilt):
     ring = cylinder(True)
     expected_volume = ring.volume()
     faces = mn.getNumpyFaces(ring.topology)
     z = mn.getNumpyVerts(ring)[:, 2]
     for face in np.flatnonzero(np.all(z[faces] == z.max(), axis=1)):
         ring.topology.deleteFace(mm.FaceId(int(face)))
+    rotation = mm.Matrix3f.rotation(mm.Vector3f(1, 0, 0), tilt)
+    ring.transform(mm.AffineXf3f.linear(rotation))
     source = tmp_path/'open-bushing.stl'
     mm.saveMesh(ring, source)
     mesh, report = repair(source, .005)
     assert report['hole_filling']['details'][0]['method'] == 'joint_planar_contours'
+    assert report['relief_backing']['accepted']
     assert report['hole_filling']['filled'] == 2 and 'voxel_passes' not in report
     after = diagnostics(mesh, mm)
     assert after['triangles'] == 2*after['vertices']  # One handle on one closed surface.
     assert mesh.volume() == pytest.approx(expected_volume, rel=.02)
-    assert mesh.computeBoundingBox().size().z == pytest.approx(.01, abs=.0001)
+    normal = np.array([0., -np.sin(tilt), np.cos(tilt)])
+    assert np.ptp(mn.getNumpyVerts(mesh) @ normal) == pytest.approx(.01, abs=.0001)
 
 
 def test_small_through_hole_survives_even_when_filled_disc_passes_distance(monkeypatch):

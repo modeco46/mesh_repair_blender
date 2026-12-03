@@ -10,13 +10,43 @@ import time
 import numpy as np
 
 
-def _exact(mesh, operation, mm, folder, deadline):
+def run_solver(cmd, root, deadline):
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    with (root/'solver.log').open('w+b') as log:
+        with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags) as process:
+            try:
+                if os.name == 'nt':
+                    from .windows_job import own_solver
+                    job = own_solver(process)
+                try:
+                    code = process.wait(timeout=max(.01, deadline-time.monotonic()))
+                finally:
+                    if os.name == 'nt':
+                        job.Close()
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        if code:
+            log.seek(max(0, log.tell()-1024))
+            raise RuntimeError(log.read().decode('utf-8', errors='replace').strip() or f'solver exit {code}')
+
+
+def _exact(mesh, operation, mm, folder, deadline, *, interior_only_faces=None):
     from meshlib import mrmeshnumpy as mn
     # NumPy accessors expose slots; the solver must receive only valid indices.
     mesh = mm.Mesh(mesh)
-    mesh.pack()
     with tempfile.TemporaryDirectory(prefix='arrangement-', dir=folder) as temp:
         root = Path(temp)
+        if interior_only_faces is None or not interior_only_faces.any():
+            mesh.pack()
+        else:
+            if operation != 'union':
+                raise ValueError('Проверка внутренних заплаток требует объёмного Boolean Union.')
+            mapping = mm.FaceMap()
+            mesh.pack(mapping)
+            indices = np.asarray([int(mapping[f]) for f in interior_only_faces], dtype=np.int64)
+            np.save(root/'interior_faces.npy', indices)
         np.save(root/'vertices.npy', mn.getNumpyVerts(mesh).astype(np.float64))
         np.save(root/'faces.npy', mn.getNumpyFaces(mesh.topology).astype(np.int64))
         del mesh
@@ -24,25 +54,7 @@ def _exact(mesh, operation, mm, folder, deadline):
             raise TimeoutError('Исчерпан бюджет времени поверхностного объединения.')
         helper = str(Path(__file__).resolve().parents[1]/'surface_solver.py')
         cmd = [sys.executable, helper, str(root), operation]
-        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        with (root/'solver.log').open('w+b') as log:
-            with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags) as process:
-                try:
-                    if os.name == 'nt':
-                        from .windows_job import own_solver
-                        job = own_solver(process)
-                    try:
-                        code = process.wait(timeout=max(.01, deadline-time.monotonic()))
-                    finally:
-                        if os.name == 'nt':
-                            job.Close()
-                except BaseException:
-                    process.kill()
-                    process.wait()
-                    raise
-            if code:
-                log.seek(max(0, log.tell()-1024))
-                raise RuntimeError(log.read().decode('utf-8', errors='replace').strip() or f'solver exit {code}')
+        run_solver(cmd, root, deadline)
         return mn.meshFromFacesVerts(np.load(root/'triangles.npy', allow_pickle=False),
                                      np.load(root/'points.npy', allow_pickle=False))
 

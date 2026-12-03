@@ -386,6 +386,7 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         job["log_stream"] = log_stream
         environment = os.environ.copy()
         environment["PYTHONNOUSERSITE"] = "1"
+        environment["MESH_REPAIR_BLENDER_BINARY"] = bpy.app.binary_path
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         job["process"] = subprocess.Popen(_command(job, operation), stdout=log_stream, stderr=subprocess.STDOUT,
                                           env=environment, creationflags=flags)

@@ -14,6 +14,9 @@
   [Исходники привязок](https://github.com/libigl/libigl-python-bindings) · [Исходники libigl](https://github.com/libigl/libigl) · [Условия CGAL](https://www.cgal.org/license.html).
 - **Blender 5.3 / Python 3.13** — хост, UI, сцена и отображение результата.
   Blender распространяется по GPL; Python — по Python Software Foundation License.
+- **3D Print Toolbox 1.5.0** послужил образцом для применения операции Blender Fill Holes.
+  Скрипт `blender_caps.py` вызывает штатную операцию BMesh на копии выделенных контуров.
+  [Исходники 3D Print Toolbox и лицензия GPL-3.0-or-later](https://projects.blender.org/extensions/print3d_toolbox).
 
 Release ZIP включает бинарные пакеты MeshLib, NumPy, SciPy и модуля libigl/CGAL для конкретной платформы. При распространении
 сборок необходимо сохранять уведомления и соблюдать условия всех поставляемых компонентов.

@@ -103,10 +103,23 @@ def coplanar_groups(mesh, loops, mm, quality, max_edges):
     return [group for group in groups if len(group['indices']) > 1]
 
 
-def fill_planar_group(mesh, edges, expected_area, max_faces, mm):
+def fill_planar_group(mesh, edges, expected_area, max_faces, mm, *, projection=None):
     from meshlib import mrmeshnumpy as mn
     candidate = mm.Mesh(mesh)
+    if projection is not None:
+        # Compute connectivity on an exactly planar copy of a float32 rim.
+        # Dropping the dominant normal axis is one-to-one on its fitted plane.
+        ids, axis, offset = projection
+        for v in ids:
+            point = list(mesh.points[v])
+            point[axis] = offset
+            candidate.points[v] = mm.Vector3f(*point)
+        candidate.invalidateCaches()
     mm.fillContours2D(candidate, mm.std_vector_Id_EdgeTag(edges))
+    if projection is not None:
+        for v in ids:
+            candidate.points[v] = mesh.points[v]
+        candidate.invalidateCaches()
     patch = candidate.topology.getValidFaces() - mesh.topology.getValidFaces()
     # Opposite rim windings subtract the bore area. Capping each ring with a
     # separate disk would add those areas and turn a through-hole into a plug.

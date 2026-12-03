@@ -406,6 +406,20 @@ def _grid_dimensions(extent, step):
     return [max(1, math.ceil(float(value)/step)+2) for value in extent]
 
 
+def _surface_rejection(report):
+    local = report.get('local_repair', {})
+    if local.get('attempted'):
+        if local.get('reason') == 'local_fix_exceeds_tolerance':
+            return 'Локальная правка превысила допуск.'
+        residual = local.get('after', {}).get('self_intersecting_faces')
+        if residual:
+            return f'Локальная правка оставила пересекающиеся грани ({residual}).'
+    attempts = report.get('surface_union', {}).get('attempts', [])
+    if attempts and attempts[-1].get('reason'):
+        return ' '.join(attempts[-1]['reason'].split())[:160]
+    return 'Быстрый ремонт не прошёл проверку.'
+
+
 def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     """Validate the full result and reuse winding data for a bounded retry."""
     from .orientation import orient_closed_components
@@ -443,10 +457,14 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     if costly_closed:
         budget = report['voxel_preflight'] = {'grid_cells': cells, 'estimated_surface_faces': 2*estimate,
                                                'explicit_fallback': settings.request_voxel_fallback}
+        if not settings.request_voxel_fallback:
+            budget['surface_reason'] = _surface_rejection(report)
         tracker.checkpoint({'voxel_estimate': report['voxel_estimate'], 'voxel_preflight': budget})
         if not settings.request_voxel_fallback:
-            message = (f'Быстрый ремонт не прошёл проверку. Воксели: {cells/1e9:.2f} млрд ячеек, '
-                       f'около {2*estimate/1e6:.1f} млн треугольников до упрощения.')
+            cells_text = f'{cells:,}'.replace(',', ' ')
+            faces_text = f'{2*estimate:,}'.replace(',', ' ')
+            message = (f"{budget['surface_reason']} Воксельный ремонт потребует {cells_text} ячеек, "
+                       f'ожидается около {faces_text} треугольников до упрощения.')
             report.update(status='voxel_fallback_available', algorithm='surface_routes_exhausted')
             emit(message)
             raise VoxelFallbackRequired(report, message)

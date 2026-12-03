@@ -51,6 +51,24 @@ def test_exterior_retry_repairs_only_the_failed_operand(tmp_path, monkeypatch):
     assert result is not None and engine.valid(info) and report['surface_union']['method'] == 'repair_operands'
 
 
+def test_dense_single_shell_reuses_the_existing_first_collision(tmp_path, monkeypatch):
+    mesh = cube(0, 1)
+    info = dict(engine.topology_info(mesh, mm), self_intersecting_faces=None, has_self_intersection=True)
+    def unexpected(*args, **kwargs):
+        pytest.fail('enumerated all collisions or split a known single component again')
+    def reject(*args, **kwargs):
+        raise ValueError('synthetic solver refusal')
+    monkeypatch.setattr(mm, 'findSelfCollidingTrianglesBS', unexpected)
+    monkeypatch.setattr(mm.MeshComponents, 'getAllComponents', unexpected)
+    monkeypatch.setattr(su, '_exact', reject)
+    report = {'acceleration': {}}
+    su.repair_assembly(mesh, info, mm, engine.Settings(.01, strict_tolerance=True),
+                       engine.Progress(lambda _: None), report, lambda _: None, tmp_path)
+    operand, = report['surface_union']['operands']
+    assert operand['has_self_intersection'] and operand['self_intersecting_faces'] is None
+    assert operand['collision_check'] == 'first_hit' and operand['attempts'][0]['reason'] == 'synthetic solver refusal'
+
+
 def test_closed_cut_and_fill_cannot_accept_a_valid_but_displaced_mesh(monkeypatch):
     mesh = cube(0, 1)
     before = dict(engine.diagnostics(mesh, mm), self_intersecting_faces=3)

@@ -263,7 +263,7 @@ def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadlin
 
 
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
-    from .engine import clean_json, valid
+    from .engine import DENSE_MESH_FACES, clean_json, valid
     started = time.monotonic()
     seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
     deadline = started + seconds
@@ -274,7 +274,8 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
         item['reason'] = 'assembly_work_budget'
         return None, None
     tracker.update(32, 'Проверка отдельных тел')
-    regions = mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
+    single = info['components'] == 1
+    regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
     for route in ('repair_operands', 'exterior_arrangement'):
         parts = []
@@ -293,16 +294,25 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
                         raise ValueError('Оболочка не ограничивает объём.')
                     if part.volume() < 0:
                         part.topology.flipOrientation()
-                    damage = info.get('self_intersecting_faces') if len(regions) == 1 else None
-                    if damage is None:
-                        damage = mm.findSelfCollidingTrianglesBS(mm.MeshPart(part)).count()
-                    operand = {'triangles': region.count(), 'self_intersecting_faces': damage}
+                    triangles = region.count()
+                    count = info.get('self_intersecting_faces') if single else None
+                    if count is not None:
+                        damaged = count > 0
+                    elif single and info.get('has_self_intersection') is not None:
+                        damaged = info['has_self_intersection']
+                    elif triangles >= DENSE_MESH_FACES:
+                        damaged = mm.findSelfCollidingTriangles(mm.MeshPart(part), outCollidingPairs=None)
+                    else:
+                        count = mm.findSelfCollidingTrianglesBS(mm.MeshPart(part)).count()
+                        damaged = count > 0
+                    operand = {'triangles': triangles, 'self_intersecting_faces': count if damaged else 0,
+                               'has_self_intersection': damaged, 'collision_check': 'first_hit' if count is None else 'counted'}
                     item['operands'].append(operand)
-                    if damage:
+                    if damaged:
                         tracker.update(34, 'Исправление повреждённой оболочки')
                         part, checked = _repair_operand(part, mm, settings, tracker, item, operand, folder,
-                                                        deadline, len(regions) > 1)
-                        if len(regions) == 1:
+                                                        deadline, not single)
+                        if single:
                             after = checked
                     parts.append(part)
                 if len(parts) == 1:

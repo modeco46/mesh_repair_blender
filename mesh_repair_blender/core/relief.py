@@ -6,12 +6,22 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
+from typing import NamedTuple
 
 import numpy as np
 from scipy.sparse.csgraph import connected_components
 
+from .height_field import back_clearance, extend_rims
 from .holes import fill_planar_group
 from .surface_union import _condition_operand, _exact, run_solver, surface_fidelity
+
+
+class _Rim(NamedTuple):
+    edge: object
+    vertices: list
+    points: np.ndarray
+    normals: np.ndarray
+    adjacent_vertices: np.ndarray
 
 
 def _rims(part, mm, edge_budget):
@@ -26,13 +36,17 @@ def _rims(part, mm, edge_budget):
             raise ValueError('Контур основания касается сам себя.')
         points = np.array([list(part.points[v]) for v in ids])
         walls = np.array([list(part.normal(part.topology.right(e))) for e in loop])
-        rings.append((edge, ids, points, walls))
+        # The previous half-edge in the origin ring leads to the third vertex
+        # of the triangle on the right of a boundary edge.
+        adjacent = np.fromiter((int(part.topology.dest(part.topology.prev(e))) for e in loop),
+                               dtype=np.int32, count=len(loop))
+        rings.append(_Rim(edge, ids, points, walls, adjacent))
     return rings
 
 
 def _supporting_plane(part, rings, q):
     from meshlib import mrmeshnumpy as mn
-    points = np.concatenate([r[2] for r in rings])
+    points = np.concatenate([r.points for r in rings])
     origin = points.mean(axis=0)
     centered = points-origin
     _, singular, axes = np.linalg.svd(centered, full_matrices=False)
@@ -42,23 +56,41 @@ def _supporting_plane(part, rings, q):
     error = float(np.max(np.abs(centered @ normal)))
     if singular[1] <= precision or error > precision:
         return None
-    signed_area = 0.
-    for _, _, rim, wall_normals in rings:
-        segments = np.roll(rim, -1, axis=0)-rim
-        lengths = np.linalg.norm(segments, axis=1)
-        # Extrusion walls may have draft. A missing patch of the front face or
-        # a tear in a curved surface does not by itself identify a back.
-        sides = np.abs(wall_normals @ normal) <= math.sin(math.radians(15))
-        if lengths[sides].sum() < .9*lengths.sum():
-            return None
-        signed_area += .5*np.cross(rim-origin, segments).sum(axis=0) @ normal
-    height = (mn.getNumpyVerts(part)-origin) @ normal
+    vertices = mn.getNumpyVerts(part)
+    height = (vertices-origin) @ normal
     if height.max() < -height.min():
         normal, height = -normal, -height
-    if height.min() < -precision or height.max() <= 2*precision or abs(signed_area) <= precision**2:
+    if height.min() < -precision or height.max() <= 2*precision:
         return None
+    segments = [np.roll(r.points, -1, axis=0)-r.points for r in rings]
+    signed_area = sum(.5*np.cross(r.points-origin, edges).sum(axis=0) @ normal for r, edges in zip(rings, segments))
+    if abs(signed_area) <= precision**2:
+        return None
+    all_walls = all_supported = True
+    for ring, edges in zip(rings, segments):
+        lengths = np.linalg.norm(edges, axis=1)
+        cosines = ring.normals @ normal
+        walls = np.abs(cosines) <= math.sin(math.radians(15))
+        # Faces of an existing back must actually lie in its plane and point
+        # in the same direction as the cap. A mere tangent is insufficient.
+        back = (np.abs(height[ring.adjacent_vertices]) <= precision) & (cosines*np.sign(signed_area) > .999)
+        required = .9*lengths.sum()
+        all_walls &= lengths[walls].sum() >= required
+        all_supported &= lengths[walls | back].sum() >= required
+    offset = 0.
+    if all_supported:
+        if not all_walls and len(rings) == 1 and len(rings[0].vertices) == 3:
+            # A single missing triangle of an existing plane is an ordinary
+            # puncture. Leave it to the standard hole and orientation repair.
+            return None
+        kind = 'extrusion_walls' if all_walls else 'existing_planar_back'
+    else:
+        kind = 'height_field'
+        offset = back_clearance(part, rings, vertices, height, normal, signed_area, precision, q)
+        if offset is None:
+            return None
     return {'normal': normal.tolist(), 'point_mm': origin.tolist(), 'rim_error_mm': error,
-            'projected_area_mm2': float(abs(signed_area))}
+            'projected_area_mm2': float(abs(signed_area)), 'recognition': kind, 'back_offset_mm': offset}
 
 
 def _blender_caps(bodies, mm, folder, deadline, audit):
@@ -71,12 +103,12 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
     for i, (part, rings, _) in enumerate(bodies):
         if len(rings) != 1:
             continue
-        edge, ids, _, _ = rings[0]
-        loop = mm.trackRightBoundaryLoop(part.topology, edge)
+        ring = rings[0]
+        loop = mm.trackRightBoundaryLoop(part.topology, ring.edge)
         face_ids = sorted({int(part.topology.right(e)) for e in loop})
         faces = [list(map(int, part.topology.getTriVerts(mm.FaceId(f)))) for f in face_ids]
         used = sorted({v for face in faces for v in face})
-        packets.append({'faces': faces, 'rim': list(map(int, ids)),
+        packets.append({'faces': faces, 'rim': list(map(int, ring.vertices)),
                         'vertices': [(v, list(part.points[mm.VertId(v)])) for v in used]})
         indices.append(i)
     if not packets:
@@ -98,8 +130,11 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
 
 def _cap(part, rings, plane, triangles, mm):
     before = part.topology.getValidFaces()
-    edges = [r[0] for r in rings]
-    ids = [v for _, ring, _, _ in rings for v in ring]
+    if plane and plane['back_offset_mm']:
+        part, triangles = extend_rims(part, rings, plane, triangles, mm)
+        rings = _rims(part, mm, 65_536)
+    edges = [r.edge for r in rings]
+    ids = [v for r in rings for v in r.vertices]
 
     def closed_sound_cap(mesh):
         return (mesh.topology.isClosed() and mesh.topology.checkValidity()
@@ -116,10 +151,10 @@ def _cap(part, rings, plane, triangles, mm):
             if (not len(vertices) and added.count() == len(triangles)
                     and (not plane or np.isclose(trial.area(added), plane['projected_area_mm2'], rtol=2e-5, atol=0))
                     and closed_sound_cap(trial)):
-                return trial, added, 'blender_holes_fill'
+                return trial, trial.topology.getValidFaces()-before, 'blender_holes_fill'
     if plane:
         axis = int(np.argmax(np.abs(plane['normal'])))
-        heights = np.concatenate([ring[2][:, axis] for ring in rings])
+        heights = np.concatenate([ring.points[:, axis] for ring in rings])
         projection = (ids, axis, plane['point_mm'][axis]) if np.ptp(heights) > 0 else None
         candidate, _ = fill_planar_group(part, edges, plane['projected_area_mm2'], 50_000, mm, projection=projection)
         method = 'joint_planar_contours' if len(rings) > 1 else 'planar_triangulation'
@@ -170,7 +205,7 @@ def _repair_boolean_contacts(source, mesh, info, mm, settings, tracker, audit, a
         if check['self_intersecting_faces']:
             edits = {'warnings': [], 'acceleration': acceleration}
             candidate, check = repair_reconstruction_intersections(candidate, check, mm, settings, tracker,
-                edits, lambda _: None, stage='Исправление пересечений после Boolean')
+                edits, lambda _: None, try_roundoff_repair=True, stage='Исправление пересечений после Boolean')
             item['rounding_repair'] = edits['reconstruction_local_repair']
         if valid(check) and same_closed_surface_topology(info, check):
             proof = item['fidelity'] = surface_fidelity(source, candidate, mm, settings.quality_mm, acceleration)
@@ -197,9 +232,9 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             if time.monotonic() >= deadline:
                 return None
             rings = _rims(part, mm, edge_budget)
-            edge_budget -= sum(len(r[1]) for r in rings)
+            edge_budget -= sum(len(r.vertices) for r in rings)
             plane = _supporting_plane(part, rings, settings.quality_mm) if rings else None
-            if rings and not plane and (len(rings) != 1 or len(rings[0][1]) > 512):
+            if rings and not plane and (len(rings) != 1 or len(rings[0].vertices) > 512):
                 return None
             bodies.append((part, rings, plane))
         if not any(plane or not rings for _, rings, plane in bodies):
@@ -208,6 +243,11 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
         boxes = [part.computeBoundingBox() for part, _, _ in bodies]
         lower = np.array([list(b.min) for b in boxes])
         upper = np.array([list(b.max) for b in boxes])
+        # Include the new perimeter in grouping when the front touched its lid.
+        for i, (_, _, plane) in enumerate(bodies):
+            if plane and plane['back_offset_mm']:
+                lower[i] -= .1*settings.quality_mm
+                upper[i] += .1*settings.quality_mm
         bounds_touch = np.all(lower[:, None] <= upper[None, :], axis=2)
         group_count, labels = connected_components(bounds_touch & bounds_touch.T, directed=False)
         group_sizes = np.bincount(labels).tolist()
@@ -216,7 +256,7 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             if rings and plane is None:
                 # Every point of a buried cap must at least be covered by the
                 # bounds of a second solid. Prove actual coverage in CGAL below.
-                rim = rings[0][2]
+                rim = rings[0].points
                 covered = np.zeros(len(rim), dtype=bool)
                 for j in np.flatnonzero(labels == labels[i]):
                     if j != i:
@@ -224,7 +264,7 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
                 if not covered.all():
                     raise ValueError('Неплоская кромка выступает за границы соседних тел.')
         tracker.update(18, 'Закрытие задних контуров рельефа')
-        use_blender = n > 1 or any(len(ring[1]) > 30 for _, rings, _ in bodies for ring in rings)
+        use_blender = n > 1 or any(len(ring.vertices) > 30 for _, rings, _ in bodies for ring in rings)
         templates = _blender_caps(bodies, mm, folder, deadline, audit) if use_blender else {}
         operands = [mm.Mesh() for _ in range(group_count)]
         hidden_faces = [mm.FaceBitSet() for _ in range(group_count)]
@@ -236,7 +276,7 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             patch = None
             if rings:
                 candidate, patch, method = _cap(part, rings, plane, templates.get(i), mm)
-                item = {'body': i+1, 'contours': len(rings), 'boundary_edges': sum(len(r[1]) for r in rings),
+                item = {'body': i+1, 'contours': len(rings), 'boundary_edges': sum(len(r.vertices) for r in rings),
                         'method': method, 'patch_triangles': patch.count(), 'interior_only': plane is None}
                 if plane:
                     item.update(plane)

@@ -262,6 +262,44 @@ def check_single_shell(addon):
         addon._settings_dict = settings_dict
 
 
+def check_sloping_relief(addon):
+    from mathutils import Matrix
+    bpy.ops.object.select_all(action='DESELECT')
+    x, y = np.meshgrid(np.linspace(-8,8,41), np.linspace(-6,6,33))
+    z = 2*(1-(x/8)**2)*(1-(y/6)**2)
+    points = np.stack((x,y,z),axis=-1).reshape(-1,3)
+    ids = np.arange(x.size).reshape(x.shape)
+    a = ids[:-1,:-1].ravel()
+    faces = np.vstack((np.column_stack((a,a+1,a+42)), np.column_stack((a,a+42,a+41))))
+    mesh = bpy.data.meshes.new('sloping-front')
+    mesh.from_pydata(points.tolist(), [], faces.tolist())
+    source = bpy.data.objects.new('sloping-front', mesh)
+    bpy.context.collection.objects.link(source)
+    source.matrix_world = Matrix.Rotation(.43,4,'X')
+    source.select_set(True)
+    bpy.context.view_layer.objects.active = source
+    bpy.context.scene.mesh_repair_settings.quality_mm = .002
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert runtime.stage == 'Готово', report.get('error', report.get('relief_backing'))
+    detail, = report['relief_backing']['details']
+    assert detail['recognition'] == 'height_field' and 0 < detail['back_offset_mm'] < .0002
+    assert not report.get('voxel_passes') and report['source_deviation']['vertices_over_quality'] == 0
+    info = report['after']
+    assert info['components'] == 1 and info['boundary_loops'] == info['self_intersecting_faces'] == 0
+    assert info['triangles'] == 2*info['vertices']-4 and 169 < info['signed_volume_mm3'] < 172
+    with tempfile.TemporaryDirectory() as folder:
+        file = str(Path(folder)/'sloping.stl')
+        assert bpy.ops.wm.stl_export(filepath=file, export_selected_objects=True) == {'FINISHED'}
+        assert bpy.ops.wm.stl_import(filepath=file) == {'FINISHED'}
+    restored = bpy.context.object.data
+    assert len(restored.vertices) == info['vertices'] and len(restored.polygons) == info['triangles']
+    edges = np.empty(len(restored.loops), np.int32)
+    restored.loops.foreach_get('edge_index', edges)
+    assert np.all(np.bincount(edges, minlength=len(restored.edges)) == 2)
+    print('INSTALLED_SLOPING_RELIEF_OK', info['triangles'], detail['back_offset_mm'], report['elapsed_seconds'])
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -300,7 +338,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.6.2" and report["engine_revision"] == "blender-1.6.2"
+    assert report["blender_addon_version"] == "1.6.3" and report["engine_revision"] == "blender-1.6.3"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -320,6 +358,7 @@ def main():
     check_single_shell(addon)
     check_extruded_backs(addon)
     check_extruded_backs(addon, tilted=True)
+    check_sloping_relief(addon)
 
 
 if __name__ == "__main__":

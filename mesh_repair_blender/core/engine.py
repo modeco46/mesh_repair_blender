@@ -1024,6 +1024,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
 
 
 def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, report, emit, *, initial_collisions=None,
+                                        try_roundoff_repair=False,
                                         stage='Локальное исправление воксельной поверхности'):
     """Keep bounded partial improvements and work on remaining collisions only."""
     from . import reduction as rd
@@ -1052,6 +1053,9 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
             attempt['reason'] = 'local_fix_invalid'
         elif after['components'] != info['components']:
             attempt['reason'] = 'local_fix_shell_count_changed'
+        elif attempt['method'] == 'boolean_seam_relax' and after['self_intersecting_faces']:
+            # Keep the established repair sequence's input intact on a miss.
+            attempt['reason'] = 'remaining_boolean_contacts'
         elif after['self_intersecting_faces'] >= best_info['self_intersecting_faces']:
             attempt['reason'] = 'no_local_improvement'
         else:
@@ -1082,6 +1086,10 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
                    ('local_degeneracies', 1, 0, .25), ('bounded_relax', 1, 80, .25),
                    ('native_relax', 0, 0, .25), ('cut_and_fill', 0, 0, .25),
                    ('bounded_relax', 2, 80, .5), ('cut_and_fill', 0, 0, .5)]
+        if try_roundoff_repair and info['self_intersecting_faces'] <= 64 and info['triangles'] <= DENSE_MESH_FACES:
+            # Float32 contacts at a Boolean seam often need only the incident
+            # vertices to move. Try the same scale used to separate STL fans.
+            methods.insert(0, ('boolean_seam_relax', 0, 4, .01))
         for method, hops, iterations, fraction in methods:
             # Only a few residual faces may use the larger, still sub-voxel,
             # correction budget. It is always checked against the same origin.
@@ -1094,16 +1102,18 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
             candidate = None
             try:
                 candidate = mm.Mesh(best)
-                if method == 'bounded_relax':
+                if method in ('bounded_relax', 'boolean_seam_relax'):
                     attempt.update(region_hops=hops, iterations=iterations)
                     region = mm.getIncidentVerts(candidate.topology, best_collisions)
                     mm.expand(candidate.topology, region, hops)
                     params = mm.MeshRelaxParams()
                     params.region, params.iterations, params.force = region, iterations, .25
                     params.limitNearInitial = True
-                    params.maxInitialDist = budget*.98
+                    # STL fan separation uses .004*q with .01*q for the
+                    # verified bound after float32 rounding.
+                    params.maxInitialDist = budget*(.4 if method == 'boolean_seam_relax' else .98)
                     mm.relax(candidate, params)
-                    if mesh.topology == candidate.topology:
+                    if method != 'boolean_seam_relax' and mesh.topology == candidate.topology:
                         rd.clamp_displacements(mesh, candidate, budget*.98, mm)
                 elif method == 'local_degeneracies':
                     region = mm.FaceBitSet(best_collisions)
@@ -1829,7 +1839,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.2',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.3',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})

@@ -172,16 +172,24 @@ def check_folded_assembly(addon):
     print('INSTALLED_SURFACE_BOOLEAN_OK', info['triangles'])
 
 
-def check_extruded_backs(addon, *, tilted=False):
+def check_extruded_backs(addon, *, tilted=False, layered=False):
     bpy.ops.object.select_all(action='DESELECT')
     # The middle solid protrudes from the plate, but its bent bottom is buried.
     # A separate raised foot verifies that a global cap cannot bridge the gap.
     boxes = [('plate', 0., 0., 4., 3., [0.]*4, 1.),
              ('detail', .5, .5, 1., 1., [.4, .4, .5, .4], 1.5),
              ('foot', 5., .25, 1., 1., [.25]*4, .75)]
+    if layered:
+        boxes = [boxes[0], ('overlap', 3., 0., 2., 3., [0.]*4, 1.),
+                 ('overhang', 4.5, .25, 1.5, 1., [.4, .5, .55, .4], 1.6),
+                 ('taper', 1., 1., 1.5, 1.5, [.3, .6, .7, .35], 1.6)]
     for name, x, y, w, h, bottom, top in boxes:
         xy = [(x,y), (x+w,y), (x+w,y+h), (x,y+h)]
-        coords = [(a,b,z) for (a,b),z in zip(xy, bottom)] + [(a,b,top) for a,b in xy]
+        upper = xy
+        if name == 'taper':
+            center = np.mean(xy, axis=0)
+            upper = center + .12*(np.asarray(xy)-center)
+        coords = [(a,b,z) for (a,b),z in zip(xy, bottom)] + [(a,b,top) for a,b in upper]
         faces = [(4,5,6,7)] + [(i, (i+1)%4, (i+1)%4+4, i+4) for i in range(4)]
         data = bpy.data.meshes.new(name)
         data.from_pydata(coords, [], faces)
@@ -200,11 +208,19 @@ def check_extruded_backs(addon, *, tilted=False):
     assert runtime.stage == 'Готово', report.get('error', report.get('relief_backing'))
     backing = report['relief_backing']
     assert backing['accepted'] and not report.get('voxel_passes')
-    assert len(backing['details']) == 3 and all(d['method'] == 'blender_holes_fill' for d in backing['details']), backing
-    assert backing['interior_only_triangles'] == 2 and backing['interior_cap_faces_on_result'] == 0
     info = report['after']
-    assert info['components'] == 2 and info['self_intersecting_faces'] == info['boundary_loops'] == 0
-    assert abs(info['signed_volume_mm3']-13) < 1e-5 and report['source_deviation']['vertices_over_quality'] == 0
+    if layered:
+        assert backing['layered_groups'] == 1 and backing['group_sizes'] == [4]
+        assert any(d['method'] == 'fixed_3d_rim' for d in backing['details'])
+        assert any(d['method'] == 'join_to_supported_back' for d in backing['details'])
+        assert backing['exposed_joins'] and all(proof['verified'] for proof in backing['exposed_joins'])
+        assert info['components'] == 1 and 15 < info['signed_volume_mm3'] < 19
+    else:
+        assert len(backing['details']) == 3 and all(d['method'] == 'blender_holes_fill' for d in backing['details']), backing
+        assert backing['interior_only_triangles'] == 2 and backing['interior_cap_faces_on_result'] == 0
+        assert info['components'] == 2 and abs(info['signed_volume_mm3']-13) < 1e-5
+    assert info['self_intersecting_faces'] == info['boundary_loops'] == 0
+    assert report['source_deviation']['vertices_over_quality'] == 0
     assert runtime.result_object and not runtime.result_object.data.polygons[0].use_smooth
     with tempfile.TemporaryDirectory() as folder:
         path = str(Path(folder)/'relief.stl')
@@ -215,7 +231,7 @@ def check_extruded_backs(addon, *, tilted=False):
     edge_indices = np.empty(len(reloaded.loops), dtype=np.int32)
     reloaded.loops.foreach_get('edge_index', edge_indices)
     assert np.all(np.bincount(edge_indices, minlength=len(reloaded.edges)) == 2)
-    print('INSTALLED_RELIEF_BACKS_OK', 'tilted' if tilted else 'level', info['components'],
+    print('INSTALLED_LAYERED_BACKS_OK' if layered else 'INSTALLED_RELIEF_BACKS_OK', 'tilted' if tilted else 'level', info['components'],
           info['signed_volume_mm3'], info['triangles'])
 
 
@@ -338,7 +354,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.6.3" and report["engine_revision"] == "blender-1.6.3"
+    assert report["blender_addon_version"] == "1.6.4" and report["engine_revision"] == "blender-1.6.4"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -358,6 +374,7 @@ def main():
     check_single_shell(addon)
     check_extruded_backs(addon)
     check_extruded_backs(addon, tilted=True)
+    check_extruded_backs(addon, tilted=True, layered=True)
     check_sloping_relief(addon)
 
 

@@ -33,6 +33,14 @@ def basic_info(mesh, mm):
             'closed': mesh.topology.isClosed(), 'dimensions_mm': [size.x, size.y, size.z]}
 
 
+def small_shell_faces(mesh, mm):
+    small = mm.FaceBitSet()
+    for region in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)):
+        if region.count() < 50:
+            small |= region
+    return small
+
+
 def shell_summary(mesh, mm, *, component_count=None):
     from meshlib import mrmeshnumpy as mn
     mesh.pack()

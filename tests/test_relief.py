@@ -233,3 +233,143 @@ def test_extreme_open_grid_stops_before_any_winding_probe(size):
         assert budget['estimated_surface_faces'] > max(engine.OUTPUT_FACE_BUDGET, 256*budget['input_triangles'])
     else:
         assert budget['grid_cells'] > 60_000_000_000
+
+
+def test_warped_extrusion_inside_plane_tolerance_keeps_its_3d_rim(tmp_path):
+    angles = np.arange(48)*(2*np.pi/48)
+    xy = 6*np.column_stack((np.cos(angles), np.sin(angles)))
+    body = open_prism(xy, 0, 2, bottom_heights=.00015*np.sin(3*angles))
+    body.transform(mm.AffineXf3f.linear(mm.Matrix3f.rotation(mm.Vector3f(1, 2, 0).normalized(), .6)))
+    report, check = repair(tmp_path, body)
+    detail, = report['relief_backing']['details']
+    assert detail['recognition'] == 'near_planar_walls' and detail['method'] == 'fixed_3d_rim'
+    assert set(map(tuple, mn.getNumpyVerts(body))) <= set(map(tuple, mn.getNumpyVerts(mm.loadMesh(tmp_path/'solid.stl'))))
+    assert check['components'] == 1 and check['boundary_loops'] == 0
+
+
+def relief_layers(overhang=False):
+    first = open_prism(rectangle(0, 0, 4, 3), 0, 1)
+    second = open_prism(rectangle(3, 0, 2, 3), 0, 1)
+    outside = open_prism(rectangle(4.5, .25, 1.5, 1), .4, 1.6, bottom_heights=[.4, .5, .55, .4])
+    x = 4.5 if overhang else 1.
+    tapered = open_prism(rectangle(x, 1, 1.5, 1.5), .3, 1.6, bottom_heights=[.3, .6, .7, .35], draft=.12)
+    return [first, second, outside, tapered]
+
+
+@pytest.mark.parametrize('tilted', [False, True])
+def test_supported_layers_keep_the_original_rims_and_buried_join(tmp_path, tilted):
+    parts = relief_layers()
+    if tilted:
+        parts.reverse()
+    assembly = mm.Mesh()
+    for part in parts:
+        assembly.addMesh(part)
+    if tilted:
+        axis = mm.Vector3f(1, 2, 3).normalized()
+        assembly.transform(mm.AffineXf3f.linear(mm.Matrix3f.rotation(axis, .57)))
+    report, check = repair(tmp_path, assembly)
+    backing = report['relief_backing']
+    assert backing['layered_groups'] == 1 and backing['group_sizes'] == [4]
+    assert any(d['method'] == 'fixed_3d_rim' for d in backing['details'])
+    assert any(d['method'] == 'join_to_supported_back' for d in backing['details'])
+    assert all(g['verified'] and g['exposed_triangles'] == 0 for g in backing['exposed_joins'])
+    assert check['components'] == 1 and 15 < check['signed_volume_mm3'] < 19
+    assert report['source_deviation']['vertices_over_quality'] == 0
+
+
+def test_join_exposed_across_empty_space_is_rejected_and_source_is_preserved(tmp_path):
+    assembly = mm.Mesh()
+    for part in relief_layers(overhang=True):
+        assembly.addMesh(part)
+    before = engine.diagnostics(assembly, mm)
+    points = mn.getNumpyVerts(assembly).copy()
+    report = {'acceleration': {'cuda_disabled': True}}
+    result = relief.try_relief_backing(assembly, before, mm, engine.Settings(.002),
+                                       engine.Progress(lambda _: None), report, tmp_path)
+    assert result is None
+    backing = report['relief_backing']
+    assert not backing['accepted'] and not backing['exposed_joins'][0]['verified']
+    assert backing['exposed_joins'][0]['exposed_triangles'] > 0
+    assert np.array_equal(points, mn.getNumpyVerts(assembly)) and engine.diagnostics(assembly, mm) == before
+
+
+@pytest.mark.parametrize('tilted', [False, True])
+def test_coplanar_seam_retry_changes_only_a_new_overlapping_lid(tmp_path, monkeypatch, tilted):
+    parts = [open_prism(rectangle(0, 0, 3, 2), 0, 1), open_prism(rectangle(2, .2, 2, 1), 0, 1.5),
+             open_prism(rectangle(5, .2), 0, 1)]
+    contact = mm.Vector3f(2.5, .7, 0)
+    transform = mm.AffineXf3f.linear(mm.Matrix3f.rotation(mm.Vector3f(1, 2, 3).normalized(), .43))
+    mesh = mm.Mesh()
+    for part in parts:
+        mesh.addMesh(part)
+    if tilted:
+        mesh.transform(transform)
+        contact = transform(contact)
+    close = relief._close_backs
+    attempts = []
+
+    def first_rounding_contact(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise relief._UnresolvedSeam(np.array([list(contact)]))
+        return close(*args, **kwargs)
+
+    monkeypatch.setattr(relief, '_close_backs', first_rounding_contact)
+    report, after = repair(tmp_path, mesh)
+    audit = report['relief_backing']
+    assert audit['coincident_back_retry'] and len(attempts) == 2
+    shifted, = [d for d in audit['details'] if 'contact_lid_displacement_mm' in d]
+    assert shifted['projected_area_mm2'] == pytest.approx(2.)
+    assert 0 < shifted['contact_lid_displacement_mm'] <= .1*report['settings']['quality_mm']
+    assert after['components'] == 2 and after['signed_volume_mm3'] == pytest.approx(9., abs=.0003)
+    assert report['source_deviation']['vertices_over_quality'] == 0
+
+
+def test_touching_edges_and_parallel_steps_do_not_trigger_lid_shift():
+    parts = [open_prism(rectangle(0, 0), 0, 1), open_prism(rectangle(1, 0), 0, 1),
+             open_prism(rectangle(0, 0), .1, 1)]
+    bodies = []
+    for part in parts:
+        rims = relief._rims(part, mm, 16)
+        bodies.append((part, rims, relief._supporting_plane(part, rims, .01)))
+    sites = np.array([[1, .5, 0], [.5, .5, 0], [.5, .5, .1]])
+    assert relief.separate_contact_backs(bodies, [0]*3, sites, .01, mm) is None
+
+
+def test_exact_zero_edge_contraction_preserves_shell_and_positive_area_faces():
+    mesh = mm.makeCube(mm.Vector3f.diagonal(2))
+    edge = mesh.topology.edgeWithLeft(mm.FaceId(0))
+    endpoint = mesh.orgPnt(edge)
+    new_edge = mesh.splitEdge(edge)
+    mesh.points[mesh.topology.dest(new_edge)] = endpoint
+    mesh.invalidateCaches()
+    original = engine.diagnostics(mesh, mm)
+    audit = {}
+    candidate, after = surface_union.contract_zero_edges(mesh, original, mm, audit)
+    assert audit['collapsed_zero_area_faces'] == 2 and after['triangles'] == 12
+    assert after['signed_volume_mm3'] == original['signed_volume_mm3']
+    assert engine.valid(after) and engine.same_closed_surface_topology(original, after)
+    assert not mm.findCloseVertices(candidate, 0.).any()
+
+
+def test_collinear_seam_is_retriangulated_without_moving_any_vertex():
+    points = np.array([[0, 0, 0], [2, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 2]], np.float32)
+    faces = np.array([[0, 3, 1], [0, 1, 2], [2, 1, 4], [0, 2, 4], [0, 4, 3], [1, 3, 4]], np.int32)
+    mesh = mn.meshFromFacesVerts(faces, points)
+    original = engine.diagnostics(mesh, mm)
+    audit = {}
+    result, after = surface_union.retriangulate_collinear_seams(mesh, original, mm, audit)
+    assert audit['retriangulated_collinear_faces'] == 1 and engine.valid(after)
+    assert np.array_equal(mn.getNumpyVerts(result), mn.getNumpyVerts(mesh))
+    assert after['signed_volume_mm3'] == original['signed_volume_mm3'] and after['triangles'] == len(faces)
+    assert not mm.findDegenerateFaces(mm.MeshPart(result)).any()
+
+
+def test_closed_surface_sign_rechecks_an_interior_point_and_retains_a_gap(monkeypatch):
+    from types import SimpleNamespace
+    from mesh_repair_blender.core.deviation import inside_flags
+    mesh = mm.makeCube(mm.Vector3f.diagonal(1), mm.Vector3f(0, 0, 0))
+    mesh.addMesh(mm.makeCube(mm.Vector3f.diagonal(1), mm.Vector3f(2, 0, 0)))
+    xyz = np.array([[.5, .5, .5], [1.5, .5, .5], [-.5, .5, .5]])
+    monkeypatch.setattr(mm, 'findSignedDistances', lambda *args: SimpleNamespace(vec_=[.5]*3))
+    assert inside_flags(xyz, np.full(3, .5), mesh, mm, .01).tolist() == [True, False, False]

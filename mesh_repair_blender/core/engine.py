@@ -1778,6 +1778,15 @@ def check_output_size(mesh, report, emit):
                            'Увеличьте допуск или отключите «Упрощать всю поверхность» для вывода плотной сетки.')
 
 
+def _removed_before_final_cleanup(report):
+    removed = [part for part in report.get('reconstruction_artifacts', {}).get('removed', [])
+               if part['reason'] == 'small_shell']
+    backing = report.get('relief_backing', {})
+    if backing.get('accepted'):
+        removed.extend(backing.get('removed_shells', ()))
+    return removed
+
+
 def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
     """Validate the serialized CLI output and retry earlier accepted stages if needed."""
     roundtrips = report['export_attempts'] = []
@@ -1813,8 +1822,7 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
             report['simplification'].update(accepted=False, after=restored['triangles'], reason=reason_code,
                                              reason_ru=reason_text(reason_code))
         elif stage == 'small_shells':
-            report['removed_shells'] = [part for part in report.get('reconstruction_artifacts', {}).get('removed', [])
-                                       if part['reason'] == 'small_shell']
+            report['removed_shells'] = _removed_before_final_cleanup(report)
         elif stage == 'cavities':
             report['removed_cavities'] = []
         elif stage == 'cleanup':
@@ -1824,6 +1832,8 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
                                           reason='export_validation_failed')
         elif stage == 'stl_contacts':
             report['surface_union']['stl_contacts'].update(accepted=False, reason='export_validation_failed')
+        elif stage == 'collinear_seams':
+            report['surface_union']['retriangulated_collinear_faces'] = 0
         elif stage == 'exterior_recovery':
             report['exterior_recovery'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'voxel_handle':
@@ -1839,7 +1849,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.3',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.4',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2089,16 +2099,11 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             after = cleaned_after
             report['after'] = after
     if settings.remove_small_shells:
-        report['removed_shells'] = [part for part in report.get('reconstruction_artifacts', {}).get('removed', [])
-                                    if part['reason'] == 'small_shell']
+        report['removed_shells'] = _removed_before_final_cleanup(report)
     if settings.remove_small_shells and after['components'] > 1:
         tracker.update(71, 'Удаление мелких оболочек')
-        from .inspection import shell_summary
-        regions = mm.MeshComponents.getAllComponents(mm.MeshPart(repaired))
-        small = mm.FaceBitSet()
-        for region in regions:
-            if region.count() < 50:
-                small |= region
+        from .inspection import shell_summary, small_shell_faces
+        small = small_shell_faces(repaired, mm)
         if small.count() and small.count() < repaired.topology.numValidFaces():
             _, removed = shell_summary(repaired.cloneRegion(small), mm)
             report['removed_shells'].extend(removed)
@@ -2110,6 +2115,10 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             emit(f'Удалено мелких оболочек: {len(removed)}.')
         elif small.count():
             report['warnings'].append('Все оболочки мелкие; удаление отменено, чтобы не получить пустой результат.')
+    if report['algorithm'] == 'surface_solid_union':
+        from .surface_union import contract_zero_edges
+        repaired, after = contract_zero_edges(repaired, after, mm, report['surface_union'])
+        report['after'] = after
     emit(f"После ремонта: {info['triangles']:,} → {after['triangles']:,} треугольников.")
     tmp = folder/'result.stl'
     final = repaired
@@ -2153,6 +2162,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         if final is not contact_base and array_output is None:
             fallbacks.append((contact_base, contact_info, 'stl_contacts'))
         del contact_base
+    if report['algorithm'] == 'surface_solid_union':
+        from .surface_union import retriangulate_collinear_seams
+        before_seams, seam_info = final, report['after']
+        final, report['after'] = retriangulate_collinear_seams(final, seam_info, mm, report['surface_union'])
+        if final is not before_seams and array_output is None:
+            fallbacks.append((before_seams, seam_info, 'collinear_seams'))
+        del before_seams
     if (report['algorithm'] == 'sparse_openvdb_winding' and not settings.strict_tolerance
             and final is not repaired and final.topology.numValidFaces() < DENSE_MESH_FACES
             and reference.topology.numValidFaces() < DENSE_MESH_FACES):

@@ -390,7 +390,7 @@ def verify_local_surface_bound(reference, candidate, tolerance, progress=lambda 
 
 
 def verify_surface_bound(reference, candidate, tolerance, progress=lambda value: None,
-                         max_depth=32, max_checks=None, acceleration=None, emit=lambda message: None):
+                         max_depth=32, max_checks=None, acceleration=None, emit=lambda message: None, *, one_way=False):
     """Conservative adaptive bidirectional bound; uncertainty REJECTS simplification.
 
     Native parallel projection chooses useful reference triangles; bound arithmetic
@@ -406,8 +406,9 @@ def verify_surface_bound(reference, candidate, tolerance, progress=lambda value:
     vertices = [mn.getNumpyVerts(m).astype(np.float64) for m in meshes]
     if any(not np.isfinite(v).all() for v in vertices):
         return {'verified': False, 'reason': 'non_finite_coordinates'}
-    total_faces = len(faces[0]) + len(faces[1])
-    if not total_faces:
+    directions = (0,) if one_way else (0, 1)
+    total_faces = sum(len(faces[d]) for d in directions)
+    if not all(len(f) for f in faces):
         return {'verified': False, 'reason': 'empty_surface'}
     max_checks = max_checks if max_checks is not None else max(1_000_000, total_faces * 16)
     scale = max(1.0, *(float(np.abs(v).max()) for v in vertices))
@@ -419,7 +420,7 @@ def verify_surface_bound(reference, candidate, tolerance, progress=lambda value:
     completed = 0
     maximum = 0.0
     measured_maximum = 0.0
-    for direction in range(2):
+    for direction in directions:
         source_faces, source_verts = faces[direction], vertices[direction]
         target_faces, target_verts = faces[1 - direction], vertices[1 - direction]
         projector = Projector(meshes[1 - direction], mm, acceleration, emit)
@@ -490,8 +491,8 @@ def verify_surface_bound(reference, candidate, tolerance, progress=lambda value:
             progress(completed / total_faces)
     return {'verified': True, 'upper_bound_mm': maximum, 'tolerance_mm': tolerance,
             'checked_subtriangles': checked, 'numeric_margin_mm': margin,
-            'reference': 'repaired_mesh_before_simplification',
-            'method': 'bidirectional_adaptive_convex_patch_bounds'}
+            'reference': 'target_surface' if one_way else 'repaired_mesh_before_simplification',
+            'method': 'one_way_adaptive_convex_patch_bounds' if one_way else 'bidirectional_adaptive_convex_patch_bounds'}
 
 
 def face_neighbors(faces):

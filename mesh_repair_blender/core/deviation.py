@@ -11,14 +11,32 @@ def inside_flags(vertices, distances, target, mm, quality_mm):
 
     flags = np.zeros(len(vertices), dtype=bool)
     candidates = np.flatnonzero(distances > quality_mm)
+    if not len(candidates):
+        return flags
+    closed = target.topology.isClosed()
+    if closed:
+        box = target.computeBoundingBox()
+        lower, upper = np.array(list(box.min)), np.array(list(box.max))
+        options = mm.SignedDistanceToMeshOptions()
+        options.signMode = mm.SignDetectionMode.WindingRule
+        surface = mm.MeshPart(target)
     for start in range(0, len(candidates), 65536):
         indices = candidates[start:start + 65536]
-        points = mm.VertCoords(mn.fromNumpyArray(vertices[indices].astype(np.float32)))
+        xyz = vertices[indices].astype(np.float32)
+        points = mm.VertCoords(mn.fromNumpyArray(xyz))
         signed = mm.findSignedDistances(target, points)
         values = np.fromiter(signed.vec_, dtype=np.float32, count=len(indices))
         if not np.isfinite(values).all():
             raise RuntimeError('Не удалось определить знак отклонения вершин.')
-        flags[indices] = values < 0
+        inside = values < 0
+        if closed:
+            # A nearest-face normal at a Boolean seam can point the wrong way.
+            # Verify apparent exterior offenders inside the box by ray counting.
+            suspect = ~inside & np.all((xyz >= lower) & (xyz <= upper), axis=1)
+            for i in np.flatnonzero(suspect):
+                signed = mm.signedDistanceToMesh(surface, mm.Vector3f(*xyz[i]), options)
+                inside[i] = signed is not None and signed < 0
+        flags[indices] = inside
     return flags
 
 

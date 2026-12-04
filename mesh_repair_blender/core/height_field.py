@@ -64,25 +64,33 @@ def back_clearance(part, rings, vertices, height, normal, cap_area, precision, q
     return float(gap)
 
 
+def append_rim_strip(mesh, old, points, mm):
+    new = [mesh.addPoint(mm.Vector3f(*point)) for point in points]
+    strip = []
+    for i, vertex in enumerate(old):
+        j = (i+1) % len(new)
+        strip.extend((vertex, old[j], new[j], vertex, new[j], new[i]))
+    added = mm.FaceBitSet()
+    remaining = mm.std_vector_Id_VertTag(strip)
+    mm.MeshBuilder.addTriangles(mesh.topology, remaining, added)
+    if len(remaining) or added.count() != 2*len(old):
+        raise ValueError('Не удалось соединить кромку с задней плоскостью.')
+    return new
+
+
 def extend_rims(part, rings, plane, triangles, mm):
     """Add only a perimeter strip. All original faces and vertices keep their indices."""
     candidate = mm.Mesh(part)
     normal = np.asarray(plane['normal'])
     origin = np.asarray(plane['point_mm'])
-    by_source, strip = {}, []
+    by_source = {}
     for ring in rings:
         points = _back_points(ring.points, origin, normal, plane['back_offset_mm'])
-        new = [candidate.addPoint(mm.Vector3f(*point)) for point in points]
+        new = append_rim_strip(candidate, ring.vertices, points, mm)
         by_source.update(zip(map(int, ring.vertices), map(int, new)))
-        for i, old in enumerate(ring.vertices):
-            j = (i+1) % len(new)
-            strip.extend((old, ring.vertices[j], new[j], old, new[j], new[i]))
-    added = mm.FaceBitSet()
-    remaining = mm.std_vector_Id_VertTag(strip)
-    mm.MeshBuilder.addTriangles(candidate.topology, remaining, added)
-    if len(remaining) or added.count() != 2*len(by_source) or candidate.topology.findNumHoles() != len(rings):
+    if candidate.topology.findNumHoles() != len(rings):
         raise ValueError('Не удалось соединить кромку с задней плоскостью.')
     if triangles:
         triangles = [[by_source[v] for v in face] for face in triangles]
-    plane['side_triangles_added'] = added.count()
+    plane['side_triangles_added'] = 2*len(by_source)
     return candidate, triangles

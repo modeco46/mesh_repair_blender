@@ -33,20 +33,28 @@ def run_solver(cmd, root, deadline):
 
 
 def _exact(mesh, operation, mm, folder, deadline, *, interior_only_faces=None):
+    result, _ = _arrangement(mesh, operation, mm, folder, deadline, interior_only_faces=interior_only_faces)
+    return result
+
+
+def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=None, trace_faces=None):
     from meshlib import mrmeshnumpy as mn
     # NumPy accessors expose slots; the solver must receive only valid indices.
     mesh = mm.Mesh(mesh)
     with tempfile.TemporaryDirectory(prefix='arrangement-', dir=folder) as temp:
         root = Path(temp)
-        if interior_only_faces is None or not interior_only_faces.any():
-            mesh.pack()
-        else:
+        tracked = [(name, faces) for name, faces in [('interior_faces', interior_only_faces), ('trace_faces', trace_faces)]
+                   if faces is not None and faces.any()]
+        if tracked:
             if operation != 'union':
                 raise ValueError('Проверка внутренних заплаток требует объёмного Boolean Union.')
             mapping = mm.FaceMap()
             mesh.pack(mapping)
-            indices = np.asarray([int(mapping[f]) for f in interior_only_faces], dtype=np.int64)
-            np.save(root/'interior_faces.npy', indices)
+            for name, faces in tracked:
+                indices = np.fromiter((int(mapping[f]) for f in faces), dtype=np.int64, count=faces.count())
+                np.save(root/(name+'.npy'), indices)
+        else:
+            mesh.pack()
         np.save(root/'vertices.npy', mn.getNumpyVerts(mesh).astype(np.float64))
         np.save(root/'faces.npy', mn.getNumpyFaces(mesh.topology).astype(np.int64))
         del mesh
@@ -55,8 +63,13 @@ def _exact(mesh, operation, mm, folder, deadline, *, interior_only_faces=None):
         helper = str(Path(__file__).resolve().parents[1]/'surface_solver.py')
         cmd = [sys.executable, helper, str(root), operation]
         run_solver(cmd, root, deadline)
-        return mn.meshFromFacesVerts(np.load(root/'triangles.npy', allow_pickle=False),
-                                     np.load(root/'points.npy', allow_pickle=False))
+        vertices = np.load(root/'points.npy', allow_pickle=False)
+        triangles = np.load(root/'triangles.npy', allow_pickle=False)
+        patch = None
+        if trace_faces is not None and trace_faces.any():
+            indices = np.load(root/'exposed.npy', allow_pickle=False)
+            patch = vertices[triangles[indices]]
+        return mn.meshFromFacesVerts(triangles, vertices), patch
 
 
 def surface_fidelity(source, candidate, mm, quality, acceleration):
@@ -77,6 +90,75 @@ def _stl_connectivity(mesh, filename, mm, expected, shell_sizes):
     if matches and len(shell_sizes) > 1:
         matches = shell_sizes == sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(restored)))
     return matches, info
+
+
+def contract_zero_edges(mesh, info, mm, audit):
+    """Remove triangles whose edge endpoints are identical in STL coordinates."""
+    from meshlib import mrmeshnumpy as mn
+    from .compute import component_ids
+    from .engine import diagnostics, same_closed_surface_topology, valid
+    short = mm.findShortEdges(mm.MeshPart(mesh), 0.)
+    if not short.any():
+        return mesh, info
+    try:
+        groups = mm.MeshComponents.getUnionFindStructureVerts(mesh, short)
+        roots = component_ids(groups.roots())
+        coords = mn.getNumpyVerts(mesh)
+        changed = np.flatnonzero(roots != np.arange(len(roots)))
+        if (len(changed) and (roots[changed].min() < 0 or
+                not np.array_equal(coords[changed], coords[roots[changed]]))):
+            return mesh, info
+        valid_faces = mesh.topology.getValidFaces()
+        faces = mn.getNumpyFaces(mesh.topology)
+        if len(faces) != valid_faces.count():
+            faces = faces[np.fromiter(map(int, valid_faces), dtype=np.int32, count=valid_faces.count())]
+        remapped = roots[faces]
+        a, b, c = remapped.T
+        keep = (a != b) & (a != c) & (b != c)
+        candidate = mn.meshFromFacesVerts(remapped[keep], coords)
+        candidate.pack()
+        after = diagnostics(candidate, mm)
+        if valid(after) and after['triangles'] == int(keep.sum()) and same_closed_surface_topology(info, after):
+            audit['collapsed_zero_area_faces'] = int((~keep).sum())
+            return candidate, after
+    except (RuntimeError, ValueError, MemoryError) as exc:
+        audit['zero_edge_contraction_error'] = str(exc)
+    return mesh, info
+
+
+def retriangulate_collinear_seams(mesh, info, mm, audit):
+    """Split the adjacent triangle at the middle of an exactly collinear face. No vertex moves."""
+    from .engine import diagnostics, valid
+    possible = mm.findDegenerateFaces(mm.MeshPart(mesh))
+    if not 0 < possible.count() <= 4096:
+        return mesh, info
+    candidate = mm.Mesh(mesh)
+    topology = candidate.topology
+    changed = 0
+    for face in possible:
+        vertices = list(topology.getTriVerts(face))
+        a, b, c = xyz = np.array([list(candidate.points[v]) for v in vertices])
+        if np.cross(b-a, c-a).any():
+            continue
+        lengths = np.linalg.norm(xyz-np.roll(xyz, -1, axis=0), axis=1)
+        if lengths.min() == 0:
+            continue
+        i = int(lengths.argmax())
+        edge = topology.findEdge(vertices[i], vertices[(i+1)%3])
+        if not topology.right(edge).valid() or mm.canFlipEdge(topology, edge) == mm.FlipEdge.Cannot:
+            continue
+        opposite = topology.getLeftTriVerts(edge.sym())[2]
+        if not np.cross(b-a, np.asarray(list(candidate.points[opposite]))-a).any():
+            continue
+        topology.flipEdge(edge)
+        changed += 1
+    if changed:
+        candidate.invalidateCaches()
+        after = diagnostics(candidate, mm)
+        if valid(after) and all(info[k] == after[k] for k in ('vertices', 'triangles', 'components')):
+            audit['retriangulated_collinear_faces'] = changed
+            return candidate, after
+    return mesh, info
 
 
 def _contact_faces_preserved(before, after, faces, mm):

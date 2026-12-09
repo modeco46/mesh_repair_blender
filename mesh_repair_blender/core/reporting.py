@@ -81,7 +81,7 @@ def report_html(report):
     estimate = report.get('voxel_estimate')
     if estimate and estimate.get('grid'):
         grid = '×'.join(str(v) for v in estimate['grid'])
-        timing = f"; оценка по пробе ≈ {fmt(estimate['estimated_seconds'])} с" if estimate.get('estimated_seconds') else ''
+        timing = f"; оценка ≈ {fmt(estimate['estimated_seconds'])} с" if estimate.get('estimated_seconds') else ''
         line(f"Воксельная сетка {grid} ≈ {fmt(estimate['cells']/1e6)} млн ячеек{timing}.")
     local = report.get('local_repair', {})
     if local.get('attempted'):

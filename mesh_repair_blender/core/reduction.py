@@ -615,6 +615,7 @@ def measured_distance(reference, candidate, mm, measurements=None, cutoff=None):
 
 
 REASONS = {
+    'back_plane_tilt': 'Не подтверждена плоскостность задней заплатки после упрощения.',
     'level_set_distance_exceeds_step': 'Измеренное отклонение от сетки после закрытия дыр превышает выбранный шаг.',
     'self_intersections': 'После упрощения остались пересекающиеся грани.',
     'volume_changed': 'Упрощение меняет объём исправленного тела более чем на 2%.',

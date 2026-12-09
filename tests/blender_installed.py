@@ -3,6 +3,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import runpy
 import tempfile
 from types import SimpleNamespace
 import time
@@ -235,6 +236,41 @@ def check_extruded_backs(addon, *, tilted=False, layered=False):
           info['signed_volume_mm3'], info['triangles'])
 
 
+def check_damaged_open_back(addon):
+    from mathutils import Matrix
+    fixture = runpy.run_path(str(Path(__file__).with_name('rim_fixture.py')))
+    vertices, faces = fixture['folded_relief_arrays'](bore=True)
+    bpy.ops.object.select_all(action='DESELECT')
+    data = bpy.data.meshes.new('Perforated relief')
+    data.from_pydata(vertices.tolist(), [], faces.tolist())
+    obj = bpy.data.objects.new('Perforated relief', data)
+    bpy.context.collection.objects.link(obj)
+    obj.matrix_world = Matrix.Rotation(.53, 4, 'Y')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.context.scene.mesh_repair_settings.quality_mm = .005
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert runtime.stage == 'Готово', report.get('error', runtime.message)
+    assert report['algorithm'] == 'surface_solid_union' and not report.get('voxel_passes')
+    assert runtime.back_contours == report['rim_capping']['loops'] == 2
+    assert report['relief_backing']['details'][0]['method'] == 'joint_planar_contours'
+    info = report['after']
+    assert info['closed'] and info['components'] == 1 and info['boundary_loops'] == info['self_intersecting_faces'] == 0
+    assert 2*info['vertices'] == info['triangles']  # the bore remains
+    assert not runtime.result_object.data.polygons[0].use_smooth
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder)/'repaired.stl')
+        assert bpy.ops.wm.stl_export(filepath=path, export_selected_objects=True) == {'FINISHED'}
+        assert bpy.ops.wm.stl_import(filepath=path) == {'FINISHED'}
+    restored = bpy.context.object.data
+    assert (len(restored.vertices), len(restored.polygons)) == (info['vertices'], info['triangles'])
+    edge_ids = np.empty(len(restored.loops), np.int32)
+    restored.loops.foreach_get('edge_index', edge_ids)
+    assert np.all(np.bincount(edge_ids, minlength=len(restored.edges)) == 2)
+    print('INSTALLED_DAMAGED_OPEN_BACK_OK', runtime.back_contours, info['triangles'])
+
+
 def check_single_shell(addon):
     bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=24, radius=.6)
     source = bpy.context.object
@@ -265,7 +301,8 @@ def check_single_shell(addon):
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
         runtime, paused = finish(addon, addon._ACTIVE)
         assert paused['status'] == 'voxel_fallback_available' and not paused['voxel_passes']
-        assert runtime.voxel_retry_available and 'ячеек' in runtime.message and not source.hide_get()
+        assert runtime.voxel_retry_available and runtime.message.startswith('Примерно ') and not source.hide_get()
+        assert paused['voxel_estimate']['estimated_seconds'] > 0 and 'ячеек' not in runtime.message
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
         runtime, resumed = finish(addon, addon._ACTIVE)
         assert runtime.stage == 'Готово' and not runtime.voxel_retry_available, runtime.message
@@ -354,7 +391,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.6.4" and report["engine_revision"] == "blender-1.6.4"
+    assert report["blender_addon_version"] == "1.7.0" and report["engine_revision"] == "blender-1.7.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -376,6 +413,7 @@ def main():
     check_extruded_backs(addon, tilted=True)
     check_extruded_backs(addon, tilted=True, layered=True)
     check_sloping_relief(addon)
+    check_damaged_open_back(addon)
 
 
 if __name__ == "__main__":

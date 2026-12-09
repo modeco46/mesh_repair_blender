@@ -72,11 +72,13 @@ class MeshRepairRuntime(PropertyGroup):
     operation: StringProperty(default="", options={"SKIP_SAVE"})
     retry_available: BoolProperty(default=False, options={"SKIP_SAVE"})
     voxel_retry_available: BoolProperty(default=False, options={"SKIP_SAVE"})
+    voxelize_capped_relief: BoolProperty(default=False, options={"SKIP_SAVE"})
     has_result: BoolProperty(default=False, options={"SKIP_SAVE"})
     triangles_before: IntProperty(default=0, options={"SKIP_SAVE"})
     triangles_after: IntProperty(default=0, options={"SKIP_SAVE"})
     components: IntProperty(default=0, options={"SKIP_SAVE"})
     boundary_loops: IntProperty(default=0, options={"SKIP_SAVE"})
+    back_contours: IntProperty(default=0, options={"SKIP_SAVE"})
     intersections: IntProperty(default=0, options={"SKIP_SAVE"})
     warning_count: IntProperty(default=0, options={"SKIP_SAVE"})
     backend: StringProperty(default="", options={"SKIP_SAVE"})
@@ -218,6 +220,12 @@ def _update_summary(runtime, report, operation):
     runtime.triangles_after = int(after.get("triangles", 0) or 0)
     runtime.components = int(after.get("components", 0) or 0)
     runtime.boundary_loops = int(after.get("boundary_loops", 0) or 0)
+    runtime.back_contours = 0
+    if operation == "repair" and report.get("after") and not report.get("voxel_passes"):
+        if report.get("rim_capping", {}).get("accepted"):
+            runtime.back_contours = report["rim_capping"]["loops"]
+        elif report.get("relief_backing", {}).get("accepted"):
+            runtime.back_contours = report.get("hole_filling", {}).get("filled", 0)
     runtime.intersections = int(after.get("self_intersecting_faces", 0) or 0)
     runtime.warning_count = len(report.get("warnings", []))
     acceleration = report.get("acceleration", {})
@@ -274,7 +282,10 @@ def _finish_job(context, job):
         if status in {"retry_without_sharpening", "voxel_fallback_available"}:
             runtime.retry_available = status == "retry_without_sharpening"
             runtime.voxel_retry_available = status == "voxel_fallback_available" or job.get("request_voxels", False)
-            runtime.stage = "Нужен повтор" if runtime.retry_available else "Дорогой воксельный ремонт"
+            runtime.voxelize_capped_relief = bool((report or {}).get("voxel_preflight", {}).get("capped_relief"))
+            runtime.stage = "Нужен повтор" if runtime.retry_available else "Воксельный ремонт"
+            if not runtime.retry_available and report and report.get("voxel_preflight", {}).get("wide_open_rim"):
+                runtime.stage = "Воксели для открытого контура"
             runtime.message = result["message"]
             return
         if status != "ok":
@@ -329,6 +340,8 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         return {"CANCELLED"}
     settings = context.scene.mesh_repair_settings
     runtime = _runtime(context)
+    rebuild_back = request_voxels and runtime.voxel_retry_available and runtime.voxelize_capped_relief
+    runtime.voxelize_capped_relief = False
     runtime.busy = True
     runtime.operation = operation
     runtime.progress = 0
@@ -381,6 +394,8 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
             values = _settings_dict(settings, force_no_sharp, request_voxels)
+            if rebuild_back:
+                values["voxelize_capped_relief"] = True
             job["settings"].write_text(json.dumps(values, indent=2), encoding="utf-8")
         log_stream = (directory / "worker.log").open("wb")
         job["log_stream"] = log_stream
@@ -604,12 +619,14 @@ class MESHREPAIR_PT_panel(Panel):
             box.progress(factor=runtime.progress / 100, type="BAR",
                          text=f"{runtime.progress}%   {elapsed//60}:{elapsed%60:02}")
             box.operator("mesh_repair.stop", icon="CANCEL")
-        if runtime.has_result:
+        if runtime.has_result and not runtime.voxel_retry_available:
             _metric(box, "Грани до", f"{runtime.triangles_before:,}")
             if runtime.triangles_after != runtime.triangles_before:
                 _metric(box, "Грани после", f"{runtime.triangles_after:,}")
             _metric(box, "Оболочки", runtime.components)
             _metric(box, "Дыры", runtime.boundary_loops)
+            if runtime.back_contours:
+                _metric(box, "Тыл закрыт · контуров", runtime.back_contours)
             _metric(box, "Пересечения", f"{runtime.intersections:,}")
             _metric(box, "Вычисления", runtime.backend)
             if runtime.warning_count:

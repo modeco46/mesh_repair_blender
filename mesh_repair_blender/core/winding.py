@@ -103,12 +103,12 @@ def _float_view(vector, shape):
     return np.ctypeslib.as_array((ctypes.c_float*len(vector)).from_address(vector.data_pointer())).reshape(shape)
 
 
-def compare_probe_surfaces(full, band, mm, step, repair_step, *, closed_cuda=False):
+def compare_probe_surfaces(full, band, mm, step, repair_step, *, closed_cuda=False, cuda_roundoff=False):
     from .engine import topology_info
     reference, candidate = topology_info(full, mm), topology_info(band, mm)
     # Both projections and marching-cubes interpolation use float32. Bound
     # their numerical differences against the *requested* repair resolution.
-    limit = min(step*.002, repair_step*.05) if closed_cuda else min(step*5e-4, repair_step*.005)
+    limit = min(step*.002, repair_step*.05) if closed_cuda or cuda_roundoff else min(step*5e-4, repair_step*.005)
     result = {'probe_matched': False, 'probe_distance_limit_mm': limit,
               'full_probe_volume_mm3': reference['signed_volume_mm3'],
               'full_probe_faces': reference['triangles'], 'band_probe_faces': candidate['triangles']}
@@ -175,13 +175,20 @@ def winding_slabs(mesh, mm, winding, params, completed, *, sharpen=False, budget
 
     # The mesher owns a copy of the slab. Only one thread at a time touches
     # the winding calculator or fresh; the executor joins before CPU fallback.
-    def next_field(size, origin):
+    def next_field(buffer, size, origin):
         launched.set()
         started = time.monotonic()
-        values = evaluate(fresh, size, origin, options)
+        values = evaluate(buffer, size, origin, options)
         return values, time.monotonic()-started
 
-    pool = ThreadPoolExecutor(max_workers=1) if prefetch and not boxes and depth < dims.z else None
+    block_samples = plane*min(depth, dims.z)
+    parallel = prefetch and not boxes and depth < dims.z and block_samples*4 <= 64*1024**2
+    pool = ThreadPoolExecutor(max_workers=1) if parallel else None
+    fields = [fresh, mm.std_vector_float()] if parallel else [fresh]
+    volumes = [mm.SimpleVolume() for _ in fields]
+    for field, volume in zip(fields, volumes):
+        field.resize(block_samples)
+        volume.data.vec_.resize(block_samples)
     launched = Event() if pool is not None else None
     pending = None
     progress['prefetch'] = pool is not None
@@ -193,18 +200,25 @@ def winding_slabs(mesh, mm, winding, params, completed, *, sharpen=False, budget
             started = time.monotonic()
             z = mesher.nextZ()
             size = mm.Vector3i(dims.x, dims.y, min(depth, dims.z-z))
-            volume = mm.SimpleVolume()
+            slot = progress['completed_blocks'] % len(volumes)
+            volume = volumes[slot]
             volume.dims, volume.voxelSize = size, spacing
             start = z + int(overlap is not None)
             end = z+size.z
             origin = first_center + mm.Vector3f(0, 0, start*step)
             new_size = mm.Vector3i(dims.x, dims.y, end-start)
             if pending is None:
-                values = evaluate(fresh, new_size, origin, band if boxes else options)
+                values = evaluate(fields[slot], new_size, origin, band if boxes else options)
                 field_time = time.monotonic()-started
             else:
                 values, field_time = pending.result()
                 pending = None
+            if pool is not None and end < dims.z:
+                next_size = mm.Vector3i(dims.x, dims.y, min(depth-1, dims.z-end))
+                next_origin = first_center + mm.Vector3f(0, 0, end*step)
+                launched.clear()
+                pending = pool.submit(next_field, fields[1-slot], next_size, next_origin)
+                launched.wait()
             copying = time.monotonic()
             progress['unique_grid_samples'] += values.size
             if boxes:
@@ -239,13 +253,6 @@ def winding_slabs(mesh, mm, winding, params, completed, *, sharpen=False, budget
             overlap = values[-1].copy() if end < dims.z else None
             del values, slab
             progress['field_seconds'] += field_time + (time.monotonic()-copying)
-            if pool is not None and end < dims.z:
-                next_size = mm.Vector3i(dims.x, dims.y, min(depth-1, dims.z-end))
-                next_origin = first_center + mm.Vector3f(0, 0, end*step)
-                launched.clear()
-                pending = pool.submit(next_field, next_size, next_origin)
-                # addPart can hold the GIL. Let the worker enter the SDK first.
-                launched.wait()
             started = time.monotonic()
             mesher.addPart(volume)
             progress['marching_cubes_seconds'] += time.monotonic()-started

@@ -274,7 +274,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
         return mesh, info
 
 
-def _clean(mesh, mm, settings, tracker, audit):
+def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
     from .engine import diagnostics, repair_reconstruction_intersections, valid
     if not mesh.topology.isClosed() or not mesh.topology.checkValidity():
         raise ValueError('Поверхность разомкнулась при переводе в координаты Blender.')
@@ -292,9 +292,15 @@ def _clean(mesh, mm, settings, tracker, audit):
     info = diagnostics(mesh, mm)
     if 0 < info['self_intersecting_faces'] <= 256:
         edits = {'warnings': [], 'acceleration': audit['acceleration']}
+        reference = mesh
         mesh, info = repair_reconstruction_intersections(mesh, info, mm, settings, tracker, edits, lambda _: None,
-                                                       stage='Исправление пересечений после Boolean')
+                                                       try_roundoff_repair=True, stage='Исправление пересечений после Boolean')
         audit.setdefault('rounding_repairs', []).append(edits['reconstruction_local_repair'])
+        if 0 < info['self_intersecting_faces'] <= 64:
+            from .boolean_seams import repair_boolean_residual
+            mesh, info, extra = repair_boolean_residual(reference, mesh, info, mm, settings.quality_mm,
+                                                       audit['acceleration'], folder, deadline)
+            audit.setdefault('seam_repairs', []).append(extra)
     if not valid(info):
         raise ValueError(f"После проверки осталось пересекающихся граней: {info['self_intersecting_faces']}.")
     if info['components'] > 1:
@@ -348,7 +354,7 @@ def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadlin
         operand['attempts'].append(item)
         try:
             candidate = _exact(part, operation, mm, folder, deadline)
-            candidate, info = _clean(candidate, mm, settings, tracker, audit)
+            candidate, info = _clean(candidate, mm, settings, tracker, audit, folder, deadline)
         except (RuntimeError, ValueError) as exc:
             item.update(accepted=False, reason=str(exc))
             if operation == 'union' and multiple:
@@ -423,7 +429,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
                 tracker.update(40, 'Построение точной наружной поверхности')
                 candidate = _exact(mesh, 'exterior', mm, folder, deadline)
             if after is None:
-                candidate, after = _clean(candidate, mm, settings, tracker, item)
+                candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
             slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
             if not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')

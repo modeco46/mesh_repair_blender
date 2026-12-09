@@ -40,6 +40,7 @@ class Settings:
     accurate_winding_max_seconds: float = 0.0
     # A one-run request from the costly-fallback button, also available to CLI callers.
     request_voxel_fallback: bool = False
+    voxelize_capped_relief: bool = False   # Rebuild the verified back on the freshly exported selection for this retry.
 
     def validate(self):
         if not math.isfinite(self.quality_mm) or not .001 <= self.quality_mm <= .5:
@@ -356,6 +357,13 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
     tracker.checkpoint({'voxel_pass': dict(item)})
     started = time.monotonic()
     try:
+        estimate = report.get('voxel_estimate', {})
+        if estimate.get('cells', 0) > DENSE_WINDING_VOXEL_LIMIT or estimate.get('triangles', 0) > 1_000_000:
+            from .voxel_estimate import closed_level_set_probe
+            item['local_probe'] = closed_level_set_probe(mesh, mm, q, closing)
+            if not item['local_probe']['accepted']:
+                item['reason'] = 'local_level_set_probe_rejected'
+                return None
         # A zero isosurface at a grazing self-contact can create hundreds of
         # tiny tunnels. Dilate/erode symmetrically within one voxel, then check
         # connectivity, handle count and both measured surface distances.
@@ -459,24 +467,34 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     estimated_faces = 2*estimate
     input_faces = mesh.topology.numValidFaces()
     costly_closed = closed and (cells > settings.voxel_max_cells or estimated_faces > OUTPUT_FACE_BUDGET)
+    from .voxel_estimate import duration_text, preflight_duration, wide_open_rim
+    wide_open = not closed and wide_open_rim(mesh, mm, settings.quality_mm)
     # A small open model with a very fine step can expand by more than four
     # full 1-to-4 subdivisions, even if its bounding box fits the cell budget.
     high_expansion = estimated_faces > OUTPUT_FACE_BUDGET and estimated_faces > 256*input_faces
     extreme_open = not closed and (cells > 10*settings.voxel_max_cells or
                                    estimated_faces > 20*OUTPUT_FACE_BUDGET or high_expansion)
-    if costly_closed or extreme_open:
+    # Closing a large back can succeed even when a fold elsewhere on the same
+    # solid cannot be repaired within q. Keep that last-resort decision visible.
+    capped_back = closed and report.get('rim_capping', {}).get('wide_relief_back', False)
+    if costly_closed or extreme_open or wide_open or capped_back:
         budget = report['voxel_preflight'] = {'grid_cells': cells, 'estimated_surface_faces': estimated_faces,
                                                'input_triangles': input_faces,
+                                               'wide_open_rim': wide_open,
+                                               'capped_relief': capped_back,
                                                'explicit_fallback': settings.request_voxel_fallback}
         if not settings.request_voxel_fallback:
             budget['surface_reason'] = _surface_rejection(report)
+            timing = preflight_duration(mesh, mm, settings.quality_mm, cells, estimated_faces, closed,
+                                        None if closed or settings.disable_cuda else cuda_module())
+            budget['timing'] = timing
+            report['voxel_estimate'].update(estimated_seconds=timing['estimated_seconds'], method=timing['method'])
+            message = duration_text(timing['estimated_seconds'])
+            report.update(status='voxel_fallback_available', algorithm='surface_routes_exhausted')
+        if wide_open:
+            report['warnings'].append('У сетки остался большой открытый контур. Воксельный ремонт может построить на его месте мембрану.')
         tracker.checkpoint({'voxel_estimate': report['voxel_estimate'], 'voxel_preflight': budget})
         if not settings.request_voxel_fallback:
-            cells_text = f'{cells:,}'.replace(',', ' ')
-            faces_text = f'{estimated_faces:,}'.replace(',', ' ')
-            message = (f"{budget['surface_reason']} Воксельный ремонт потребует {cells_text} ячеек, "
-                       f'ожидается около {faces_text} треугольников до упрощения.')
-            report.update(status='voxel_fallback_available', algorithm='surface_routes_exhausted')
             emit(message)
             raise VoxelFallbackRequired(report, message)
     large_source = (mesh.topology.numValidFaces() >= DENSE_MESH_FACES or 'dense_routing' in report)
@@ -699,7 +717,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
                                             span=(41, 42), boxes=candidate_boxes, scan=scan,
                                             probe_signs=scan_signs if scan else None)
                         band_seconds = time.monotonic()-band_started
-                        comparison = compare_probe_surfaces(probe_mesh, trial, mm, probe_step, settings.quality_mm)
+                        comparison = compare_probe_surfaces(probe_mesh, trial, mm, probe_step, settings.quality_mm,
+                            cuda_roundoff=not settings.strict_tolerance and 'cuda' in report['compute_device'])
                         del trial
                         band_info.setdefault('comparisons', []).append(dict(comparison, method=method))
                         if comparison['probe_matched']:
@@ -1344,8 +1363,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 verification = check['verification'] = {'verified': False, 'mode': 'measured_not_proven',
                     'reference': 'repaired_mesh_before_simplification',
                     'method': 'bidirectional_vertices_to_surface'}
-                # Beyond 1.2q neither acceptance nor the protected retry is possible.
-                deviation = rd.measured_distance(exported, candidate, mm, verification, 1.2*settings.quality_mm)
+                deviation = rd.measured_distance(exported, candidate, mm, verification)
                 verification['max_deviation_mm'] = deviation
                 compact = info['triangles'] <= OUTPUT_FACE_BUDGET
                 compact_saved = compact_base or (last_valid is not None and last_valid[1]['triangles'] <= OUTPUT_FACE_BUDGET)
@@ -1849,7 +1867,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.6.4',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.7.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1917,6 +1935,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     before_holes = mesh
     from .relief import try_relief_backing
     relief = try_relief_backing(mesh, info, mm, settings, tracker, report, folder)
+    if settings.request_voxel_fallback and settings.voxelize_capped_relief and relief is None:
+        raise ValueError('Не удалось повторно построить проверенную крышку на текущем выделении. Запустите обычный ремонт.')
     backing_reference = None
     defer_patches = not dense_input and not settings.request_voxel_fallback
     local_limit = max(settings.local_fix_max_faces, int(info['triangles']*settings.local_fix_fraction))
@@ -1937,7 +1957,14 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     hole_report['deferred_patches_enabled'] = defer_patches and backing_reference is None
     report['hole_filling'] = hole_report
     tracker.update(30, 'Проверка после заполнения дыр')
-    if backing_reference is not None:
+    if backing_reference is not None and report['relief_backing'].get('requires_surface_repair'):
+        repaired = after = None
+        report['local_repair'] = {'attempted': False, 'accepted': False, 'reason': 'closed_surface_solver_first'}
+        report['rim_capping'] = {'accepted': True, 'loops': hole_report['filled'], 'method': 'relief_backs',
+                                 'wide_relief_back': any(item['rim_span_mm'] > 100*settings.quality_mm
+                                                         for item in hole_report['details']),
+                                 'inherited_intersecting_faces': info['self_intersecting_faces']}
+    elif backing_reference is not None:
         repaired, after = mesh, info
         if backing_reference is not mesh:
             # This stage describes the closed operands before their Boolean.
@@ -1999,8 +2026,24 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     tracker.checkpoint({'after_hole_filling': info, 'hole_filling': {key: hole_report[key]
                         for key in ('holes_before', 'holes_after', 'filled', 'rejected', 'skipped')}})
     del before_holes
-    if hole_report['holes_after']:
-        report['warnings'].append(f"После безопасного заполнения осталось дыр: {hole_report['holes_after']}. Они переданы объёмному восстановлению.")
+    backing = report.get('relief_backing', {})
+    unsafe_join = (backing.get('reason_code') == 'interior_cap_on_boundary'
+                   or any(not p['verified'] for p in backing.get('exposed_joins', [])))
+    if (repaired is None and backing_reference is None and not unsafe_join and not dense_input and not info['closed']
+            and info['topology_valid'] and info['boundary_loops'] and not settings.request_voxel_fallback):
+        # Close each remaining body on a private copy before the solid solver.
+        from .capping import cap_remaining_rims
+        tracker.update(30, 'Закрытие оставшихся контуров заплатками')
+        capped, cap_report = cap_remaining_rims(mesh, mm, settings, tracker, emit)
+        report['rim_capping'] = cap_report
+        if capped is not None:
+            mesh = capped
+            info = diagnostics(mesh, mm)
+            backing_reference = mesh
+            report['after_rim_capping'] = info
+            report['warnings'].append('Оставшиеся контуры закрыты заплатками. Проверьте форму задней стороны.')
+    if not info['closed'] and hole_report['holes_after']:
+        report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
     t = time.monotonic()
     if repaired is not None and backing_reference is None:
         report['algorithm'] = 'local_cut_and_fill'
@@ -2142,6 +2185,21 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         final = finish_planar_faces(repaired, final, mm, settings, tracker, report, emit, shape_reference)
         if final is not before_planar and array_output is None:
             fallbacks.append((before_planar, before_planar_info, 'planar_finish'))
+    if final is not repaired and report.get('relief_backing', {}).get('accepted'):
+        from .relief import reduced_back_violation
+        backing = report['relief_backing']
+        try:
+            violation = reduced_back_violation(repaired, final, backing['details'], settings.quality_mm, mm, report['acceleration'])
+        except (ValueError, RuntimeError, MemoryError) as exc:
+            violation = {'verification_error': str(exc)}
+        if violation:
+            backing['reduction_rejected'] = violation
+            final, report['after'] = repaired, after
+            fallbacks.clear()
+            for name in ('simplification', 'planar_finish'):
+                if report.get(name, {}).get('accepted'):
+                    report[name].update(accepted=False, reason='back_plane_tilt', after=after['triangles'])
+            emit('Сохранена проверенная сетка до упрощения, чтобы задняя поверхность осталась плоской.')
     if report['algorithm'] == 'surface_solid_union' and final is not repaired:
         from .surface_union import surface_fidelity
         union_source = backing_reference if backing_reference is not None else reference

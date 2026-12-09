@@ -6,3 +6,4 @@ __pycache__/
 dist/
 mesh_repair_blender/vendor/
 *.blend1
+tests/data/maria2.stl

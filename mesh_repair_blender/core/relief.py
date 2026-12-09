@@ -12,7 +12,7 @@ import numpy as np
 from scipy.sparse.csgraph import connected_components
 
 from .height_field import back_clearance, extend_rims
-from .holes import fill_planar_group
+from .holes import fill_planar_group, patch_collisions
 from .layered_relief import check_exposed_join, close_layer, projected_cap, separate_contact_backs, shared_back_planes
 from .surface_union import _arrangement, _condition_operand, _exact, run_solver, surface_fidelity
 
@@ -62,7 +62,7 @@ def _supporting_plane(part, rings, q):
     precision = min(.02*q, 8*np.finfo(np.float32).eps*max(1., float(np.abs(points).max())))
     error = float(np.max(np.abs(centered @ normal)))
     near_planar = error > precision
-    if singular[1] <= precision or error > max(precision, .25*q) or (near_planar and len(rings) != 1):
+    if singular[1] <= precision or error > max(precision, .25*q):
         return None
     vertices = mn.getNumpyVerts(part)
     height = (vertices-origin) @ normal
@@ -112,8 +112,8 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
     if not binary or not Path(binary).is_file():
         return {}
     packets, indices = [], []
-    for i, (part, rings, _) in enumerate(bodies):
-        if len(rings) != 1:
+    for i, (part, rings, plane) in enumerate(bodies):
+        if len(rings) != 1 or plane and plane['recognition'] == 'near_planar_walls':
             continue
         ring = rings[0]
         loop = mm.trackRightBoundaryLoop(part.topology, ring.edge)
@@ -140,7 +140,101 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
         return {}
 
 
-def _cap(part, rings, plane, triangles, mm):
+def _project_rims(part, rings, plane, q, mm):
+    """Move only the boundary to the fitted plane, bounded after float32 conversion."""
+    normal, origin = np.asarray(plane['normal']), np.asarray(plane['point_mm'])
+    from meshlib import mrmeshnumpy as mn
+    projected = mm.Mesh(part)
+    vertices = mm.VertBitSet()
+    maximum = 0.
+    for ring in rings:
+        points = (ring.points-((ring.points-origin) @ normal)[:, None]*normal).astype(np.float32)
+        maximum = max(maximum, float(np.linalg.norm(points-ring.points, axis=1).max()))
+        if maximum > .25*q:
+            raise ValueError('Проекция кромки на заднюю плоскость превышает четверть допуска.')
+        for vertex, point in zip(ring.vertices, points):
+            projected.points[vertex] = mm.Vector3f(*point)
+            vertices.autoResizeSet(vertex)
+    projected.invalidateCaches()
+    incident = mm.getIncidentFaces(part.topology, vertices)
+    face_ids = np.fromiter(map(int, incident), dtype=np.int32, count=incident.count())
+    faces = mn.getNumpyFaces(part.topology)[face_ids]
+    normals = []
+    for operand in (part, projected):
+        corners = mn.getNumpyVerts(operand)[faces].astype(float)
+        normals.append(np.cross(corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]))
+    if np.any(np.einsum('ij,ij->i', *normals) <= 0):
+        raise ValueError('Проекция кромки развернула или схлопнула грань стенки.')
+    return projected, maximum
+
+
+def _cap_tilt(mesh, faces, normal):
+    from meshlib import mrmeshnumpy as mn
+    indices = np.fromiter(map(int, faces), dtype=np.int32, count=faces.count())
+    tri = mn.getNumpyVerts(mesh)[mn.getNumpyFaces(mesh.topology)[indices]].astype(float)
+    cross = np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0])
+    lengths = np.linalg.norm(cross, axis=1)
+    if not len(lengths) or lengths.min() == 0:
+        return 90.
+    return math.degrees(math.acos(np.clip(np.min(np.abs(cross @ normal)/lengths), 0., 1.)))
+
+
+def reduced_back_violation(reference, candidate, details, q, mm, acceleration):
+    """Identify a tilted reduced facet supported by the original flat lid, including rotated lids with bores."""
+    from meshlib import mrmeshnumpy as mn
+    from .compute import Projector
+    from .reduction import projection_arrays
+
+    planes = [d for d in details if 'cap_max_tilt_deg' in d]
+    if not planes:
+        return None
+    source_v, source_f = mn.getNumpyVerts(reference), mn.getNumpyFaces(reference.topology)
+    verts, faces = mn.getNumpyVerts(candidate), mn.getNumpyFaces(candidate.topology)
+    projector = None
+    cosine = math.cos(math.radians(.5))
+    for d in planes:
+        normal = np.array(d['normal'])
+        origin = np.array(d['point_mm']) - d['back_offset_mm']*normal
+        low, high = np.asarray(d['rim_bounds_mm'])
+        rounding = 8*np.finfo(np.float32).eps*max(1., np.maximum(abs(low), abs(high)) @ abs(normal))
+        for start in range(0, len(faces), 32768):
+            block = faces[start:start+32768]
+            tri = verts[block[np.all(block >= 0, axis=1)]].astype(float)
+            centers = tri.mean(axis=1)
+            nearby = np.all((centers >= low-q) & (centers <= high+q), axis=1)
+            tri = tri[nearby]
+            tri = tri[np.max(abs((tri-origin) @ normal), axis=1) <= 1.2*q+rounding]
+            cross = np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0])
+            dot = -cross @ normal
+            length = np.linalg.norm(cross, axis=1)
+            tilted = (dot >= 0) & (dot < cosine*length)
+            if not tilted.any():
+                continue
+            # Three interior samples distinguish the actual lid from adjacent
+            # side walls and fronts which happen to lie close to the fitted plane.
+            suspect = tri[tilted]
+            samples = .7*suspect + .3*suspect.mean(axis=1, keepdims=True)
+            if projector is None:
+                projector = Projector(reference, mm, acceleration)
+            points = mn.fromNumpyArray(np.ascontiguousarray(samples.reshape(-1, 3), dtype=np.float32))
+            projections = mm.std_vector_MeshProjectionResult()
+            projector.findProjections(projections, points, None, None, float(np.finfo(np.float32).max), 0)
+            ids, _ = projection_arrays(projections, mm)
+            if (ids < 0).any():
+                raise ValueError('Не удалось сопоставить заплатку с поверхностью до упрощения.')
+            base = source_v[source_f[ids]].astype(float)
+            flat = np.max(abs((base-origin) @ normal), axis=1) <= rounding
+            face_normals = np.cross(base[:, 1]-base[:, 0], base[:, 2]-base[:, 0])
+            sizes = np.linalg.norm(face_normals, axis=1)
+            on_back = (flat & (sizes > 0) & (-face_normals @ normal >= cosine*sizes)).reshape(-1, 3).all(axis=1)
+            if on_back.any():
+                worst = np.min((dot[tilted]/length[tilted])[on_back])
+                return {'body': d['body'], 'tilt_deg': math.degrees(math.acos(np.clip(worst, 0., 1.)))}
+    return None
+
+
+def _cap(part, rings, plane, triangles, mm, q):
+    original = part
     before = part.topology.getValidFaces()
     if plane and plane['back_offset_mm']:
         part, triangles = extend_rims(part, rings, plane, triangles, mm)
@@ -149,15 +243,78 @@ def _cap(part, rings, plane, triangles, mm):
     ids = [v for r in rings for v in r.vertices]
 
     def closed_sound_cap(mesh):
-        return (mesh.topology.isClosed() and mesh.topology.checkValidity()
-                and mesh.topology.numValidVerts() == part.topology.numValidVerts()
-                and not mm.findSelfCollidingTriangles(mm.MeshPart(mesh), outCollidingPairs=None))
+        if not (mesh.topology.isClosed() and mesh.topology.checkValidity()
+                and mesh.topology.numValidVerts() == part.topology.numValidVerts()):
+            return False
+        if not mm.findSelfCollidingTriangles(mm.MeshPart(mesh), outCollidingPairs=None):
+            return True
+        if not mm.findSelfCollidingTriangles(mm.MeshPart(original), outCollidingPairs=None):
+            return False
+        # An inherited collision elsewhere is harmless to this cap. Every new
+        # or moved face must be clear, even when the global count is unchanged.
+        added = mesh.topology.getValidFaces()-before
+        changed_hits = patch_collisions(original, mesh, added, mm)
+        if not changed_hits.any():
+            return True
+        if (changed_hits & added).any():
+            return False
+        # Projecting a rim can move a wall already involved in a crossing.
+        # Compare pair identities so removing one hit cannot hide a new one.
+        hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh))
+        if hits.count() > 512:
+            return False
+        def pairs(operand, region):
+            return {tuple(sorted((int(pair.aFace), int(pair.bFace))))
+                    for pair in mm.findSelfCollidingTriangles(mm.MeshPart(operand, region))}
+        return pairs(mesh, hits) <= pairs(original, hits & before)
 
     if plane and plane['recognition'] == 'near_planar_walls':
-        candidate, patch = projected_cap(part, np.asarray(plane['normal']), mm)
-        if not closed_sound_cap(candidate):
-            raise ValueError('Заплатка на измеренной кромке не прошла проверку пересечений.')
-        return candidate, patch, 'fixed_3d_rim'
+        normal = np.asarray(plane['normal'])
+        if len(rings) == 1:
+            candidate, patch = projected_cap(part, normal, mm)
+            if (_cap_tilt(candidate, patch, normal) <= .5
+                    and not mm.findSelfCollidingTriangles(mm.MeshPart(part), outCollidingPairs=None)
+                    and closed_sound_cap(candidate)):
+                return candidate, patch, 'fixed_3d_rim'
+        def flat_lid(body, contours):
+            if len(contours) == 1:
+                return projected_cap(body, normal, mm)
+            axis = int(np.argmax(np.abs(normal)))
+            rim_ids = [v for ring in contours for v in ring.vertices]
+            lid, _ = fill_planar_group(body, [r.edge for r in contours], plane['projected_area_mm2'], 50_000, mm,
+                                        projection=(rim_ids, axis, plane['point_mm'][axis]))
+            return lid, lid.topology.getValidFaces()-body.topology.getValidFaces()
+
+        try:
+            part, movement = _project_rims(original, rings, plane, q, mm)
+            candidate, lid = flat_lid(part, rings)
+            if not closed_sound_cap(candidate):
+                raise ValueError('Проекция кромки изменила пересечения стенки.')
+            detail = {'rim_displacement_mm': movement}
+        except (ValueError, RuntimeError):
+            # A float32 change at the foot of a folded wall can replace a
+            # pre-existing intersection pair. Keep the wall and offset only its lid.
+            points = np.concatenate([r.points for r in rings])
+            origin = np.asarray(plane['point_mm'])
+            heights = (points-origin) @ normal
+            rounding = 4*np.finfo(np.float32).eps*max(1., np.abs(points).max(axis=0) @ np.abs(normal))
+            offset = max(0., -heights.min())+rounding
+            bottom = (points-(heights+offset)[:, None]*normal).astype(np.float32)
+            distance = float(np.linalg.norm(bottom-points, axis=1).max())
+            if distance > .25*q or np.max((bottom-origin) @ normal) >= heights.min():
+                raise ValueError('Нельзя отделить плоскую крышку от стенки в пределах четверти допуска.')
+            extra = dict(plane, back_offset_mm=offset)
+            part, _ = extend_rims(original, rings, extra, None, mm)
+            candidate, lid = flat_lid(part, _rims(part, mm, 65536))
+            if not closed_sound_cap(candidate):
+                raise ValueError('Новая крышка пересекает стенку.')
+            detail = {'back_offset_mm': float(offset), 'lid_displacement_mm': distance}
+        tilt = _cap_tilt(candidate, lid, normal)
+        if tilt > .5:
+            raise ValueError('Точности координат недостаточно для плоской заплатки.')
+        plane.update(detail, cap_max_tilt_deg=tilt)
+        return candidate, candidate.topology.getValidFaces()-before, ('joint_planar_contours' if len(rings) > 1
+                                                                      else 'projected_planar_back')
 
     if triangles and len(rings) == 1 and np.shape(triangles) == (len(ids)-2, 3):
         allowed = set(map(int, ids))
@@ -237,7 +394,8 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
     from .engine import clean_json
     n = info['components']
     if (not 0 < info['boundary_loops'] <= 256 or n > 128 or not info['topology_valid']
-            or n*((info['triangles']+7)//8) > 128*1024**2 or settings.request_voxel_fallback):
+            or n*((info['triangles']+7)//8) > 128*1024**2
+            or (settings.request_voxel_fallback and not settings.voxelize_capped_relief)):
         return None
     started = time.monotonic()
     deadline = started + min(60., settings.union_max_seconds)
@@ -270,6 +428,8 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
         _, labels = connected_components(bounds_touch & bounds_touch.T, directed=False)
         group_sizes = np.bincount(labels).tolist()
         audit['group_sizes'] = group_sizes
+        if settings.request_voxel_fallback and (len(group_sizes) != n or any(r and not p for _, r, p in bodies)):
+            return None
         supports = {}
         shifted = False
         while True:
@@ -338,6 +498,7 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
     for i, (part, rings, plane) in enumerate(bodies):
         if time.monotonic() >= deadline:
             raise TimeoutError('Исчерпан бюджет поверхностного ремонта рельефа.')
+        plane = dict(plane) if plane else None
         group = labels[i]
         support = supports.get(group)
         hidden = traced = False
@@ -348,7 +509,7 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                 candidate, patch, method, extra = close_layer(part, rings[0], support, settings.quality_mm, mm)
             else:
                 try:
-                    candidate, patch, method = _cap(part, rings, plane, templates.get(i), mm)
+                    candidate, patch, method = _cap(part, rings, plane, templates.get(i), mm, settings.quality_mm)
                     hidden = plane is None
                 except (ValueError, RuntimeError):
                     if not layer or plane and 'contact_lid_displacement_mm' in plane:
@@ -356,14 +517,16 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                     candidate, patch, method, extra = close_layer(part, rings[0], support, settings.quality_mm, mm)
             traced = method == 'join_to_supported_back'
             item = {'body': i+1, 'contours': len(rings), 'boundary_edges': sum(len(r.vertices) for r in rings),
+                    'rim_span_mm': max(float(np.linalg.norm(np.ptp(r.points, axis=0))) for r in rings),
                     'method': method, 'patch_triangles': patch.count(), 'interior_only': hidden, **extra}
             if plane:
                 item.update(plane)
+                if 'cap_max_tilt_deg' in plane:
+                    points = np.concatenate([r.points for r in rings])
+                    item['rim_bounds_mm'] = [points.min(axis=0).tolist(), points.max(axis=0).tolist()]
             audit['details'].append(item)
         else:
             candidate = mm.Mesh(part)
-            if mm.findSelfCollidingTriangles(mm.MeshPart(candidate), outCollidingPairs=None):
-                raise ValueError('В замкнутом теле сборки найдены самопересечения.')
         volume = candidate.volume()
         if not math.isfinite(volume) or volume == 0:
             raise ValueError('Заполненная оболочка имеет нулевой или неопределённый объём.')
@@ -420,9 +583,15 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                         audit.update(seam, fidelity=proof, removed_shells=removed)
                         result, after = outer, info
         if after['self_intersecting_faces']:
+            reference = result
             result, after = _repair_boolean_contacts(assembly, result, after, mm, settings, tracker, audit,
                                                      report['acceleration'], deadline)
-    if not valid(after):
+            if 0 < after['self_intersecting_faces'] <= 64:
+                from .boolean_seams import repair_boolean_residual
+                result, after, audit['seam_repair'] = repair_boolean_residual(reference, result, after, mm,
+                    settings.quality_mm, report['acceleration'], folder, deadline)
+    inherited = not overlaps and after['closed'] and after['topology_valid'] and after['self_intersecting_faces'] > 0
+    if not valid(after) and not inherited:
         audit['candidate'] = after
         if overlaps and after['closed'] and after['topology_valid'] and 0 < after['self_intersecting_faces'] <= 256:
             from meshlib import mrmeshnumpy as mn
@@ -442,6 +611,8 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
         report['surface_union'] = {'accepted': True, 'method': 'relief_winding_union', 'components': n}
     report['algorithm'] = 'surface_solid_union' if overlaps else 'surface_repair' if n == 1 else 'closed_components_preserved'
     audit.update(accepted=True, method='cgal_winding_union' if overlaps else 'independent_backs')
+    if inherited:
+        audit.update(requires_surface_repair=True, inherited_intersecting_faces=after['self_intersecting_faces'])
     if audit['interior_only_triangles']:
         audit['interior_cap_faces_on_result'] = 0
     holes = {'holes_before': holes_before, 'filled': holes_before, 'holes_after': 0,

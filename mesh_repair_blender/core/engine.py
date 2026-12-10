@@ -147,9 +147,11 @@ def topology_info(mesh, mm):
     }
 
 
-def diagnostics(mesh, mm, callback=None):
+def diagnostics(mesh, mm, callback=None, *, geometry=None):
     part = mm.MeshPart(mesh)
     collisions = mm.findSelfCollidingTrianglesBS(part, callback) if callback else mm.findSelfCollidingTrianglesBS(part)
+    if geometry is not None:
+        geometry["collisions"] = collisions
     return dict(topology_info(mesh, mm), self_intersecting_faces=collisions.count())
 
 
@@ -1867,7 +1869,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.7.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.8.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})

@@ -15,6 +15,7 @@ import tomllib
 import uuid
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ExportHelper
@@ -30,11 +31,56 @@ _ACTIVE = None
 _CACHED_JOB_DIR = None
 _LAST_REPAIR = None
 
+_ADVICE = None
+
+
+def _selection_key(context):
+    scene = context.scene
+    settings = scene.mesh_repair_settings
+    objects = sorted((o.session_uid, o.data.session_uid, tuple(v for row in o.matrix_world for v in row))
+                     for o in context.selected_objects if o.type == "MESH")
+    return (scene.session_uid, scene.frame_current_final, scene.unit_settings.scale_length, tuple(objects),
+            settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
+            settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
+            settings.restore_sharp_edges)
+
+
+def _current_advice(context):
+    if _ADVICE is not None and context.mode == "OBJECT" and _ADVICE["key"] == _selection_key(context):
+        return _ADVICE.get("report")
+    return None
+
+
+@persistent
+def _geometry_updated(scene, depsgraph):
+    global _ADVICE
+    if _ADVICE is None:
+        return
+    watched = _ADVICE["watched"]
+    if any(u.is_updated_geometry and u.id.original.session_uid in watched for u in depsgraph.updates):
+        _ADVICE = None
+
+
+@persistent
+def _forget_advice(*unused):
+    global _ADVICE
+    _ADVICE = None
+
+
+def _quality_changed(settings, context):
+    if context and hasattr(context.window_manager, "mesh_repair_runtime"):
+        runtime = _runtime(context)
+        if runtime.voxel_retry_available or runtime.retry_available:
+            runtime.voxel_retry_available = runtime.voxelize_capped_relief = runtime.retry_available = False
+            runtime.stage = "Допуск изменён"
+            runtime.message = ""
+            _redraw(context)
+
 
 class MeshRepairSettings(PropertyGroup):
     quality_mm: FloatProperty(
         name="Допуск, мм", description="Шаг ремонта. При обычном упрощении единичные участки могут превысить допуск до 12%", default=0.02,
-        min=0.001, max=0.5, precision=3,
+        min=0.001, max=0.5, precision=3, update=_quality_changed,
     )
     collapse_coplanar: BoolProperty(name="Схлопывать плоскости", default=True)
     coplanar_angle_deg: FloatProperty(
@@ -312,7 +358,9 @@ def _finish_job(context, job):
             _CACHED_JOB_DIR = job["directory"]
             retain_job = True
         else:
-            runtime.message = "Проверка завершена; геометрия не изменена."
+            if _ADVICE is not None and _ADVICE.get("job_id") == job["id"]:
+                _ADVICE["report"] = (report or {}).get("tolerance_advice")
+            runtime.message = "Проверка завершена."
         runtime.progress = 100
         runtime.stage = "Готово"
     except Exception as exc:
@@ -334,10 +382,12 @@ def _finish_job(context, job):
 
 
 def _begin(context, operation, operator, force_no_sharp=False, request_voxels=False):
-    global _ACTIVE
+    global _ACTIVE, _ADVICE
     if _ACTIVE is not None:
         operator.report({"WARNING"}, "MeshRepair уже выполняет задачу.")
         return {"CANCELLED"}
+    if operation == "check":
+        _ADVICE = None
     settings = context.scene.mesh_repair_settings
     runtime = _runtime(context)
     rebuild_back = request_voxels and runtime.voxel_retry_available and runtime.voxelize_capped_relief
@@ -393,6 +443,11 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         else:
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
+            if operation == "check":
+                key = _selection_key(context)
+                _ADVICE = {"key": key, "job_id": job["id"],
+                           "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
+                                       for uid in (obj.session_uid, obj.data.session_uid)}}
             values = _settings_dict(settings, force_no_sharp, request_voxels)
             if rebuild_back:
                 values["voxelize_capped_relief"] = True
@@ -482,6 +537,30 @@ class MESH_REPAIR_OT_check_selected(_MeshRepairModal, Operator):
 
     def execute(self, context):
         return _begin(context, "check", self)
+
+
+def _advised_quality(context, advice):
+    key = "voxel_mm" if _runtime(context).voxel_retry_available else "surface_mm"
+    return advice.get(key) if advice and advice.get("status") == "recommended" else None
+
+
+class MESH_REPAIR_OT_apply_tolerance(Operator):
+    bl_idname = "mesh_repair.apply_tolerance"
+    bl_label = "Применить допуск"
+    bl_description = "Подставить рекомендацию для текущего выделения в поле допуска"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return not _runtime(context).busy and _advised_quality(context, _current_advice(context)) is not None
+
+    def execute(self, context):
+        q = _advised_quality(context, _current_advice(context))
+        if q is None:
+            return {"CANCELLED"}
+        context.scene.mesh_repair_settings.quality_mm = q
+        _redraw(context)
+        return {"FINISHED"}
 
 
 class MESH_REPAIR_OT_stop(Operator):
@@ -595,6 +674,33 @@ def _metric(layout, label, value):
     right.label(text=str(value))
 
 
+def _draw_advice(box, context, width):
+    advice = _current_advice(context)
+    if not advice:
+        return
+    runtime = _runtime(context)
+    q = _advised_quality(context, advice)
+    if q is None:
+        message = {
+            "time_budget": "Допуск: недостаточно данных за 5 с",
+            "below_minimum": "Оценка ниже 0,001 мм",
+            "flat": "Плоская поверхность без толщины",
+            "precision": "Точности координат недостаточно",
+        }.get(advice.get("reason"), "Допуск оценить не удалось")
+        if runtime.voxel_retry_available and advice.get("status") == "recommended":
+            message = ("Воксельный шаг меньше 0,001 мм" if advice.get("voxel_below_minimum")
+                       else "Толщина для вокселей не определена")
+        for line in textwrap.wrap(message, width=max(12, int((width - 30) / 7))):
+            box.label(text=line)
+        return
+    label = "Для вокселей" if runtime.voxel_retry_available else "Рекомендуется"
+    _metric(box, label, f"{q:.3f} мм".replace(".", ","))
+    if advice.get("confidence") == "limited":
+        box.label(text="Оценка ограничена")
+    if abs(context.scene.mesh_repair_settings.quality_mm - q) > .00001:
+        box.operator("mesh_repair.apply_tolerance", text="Применить допуск")
+
+
 class MESHREPAIR_PT_panel(Panel):
     bl_label = "Mesh Repair"
     bl_idname = "MESHREPAIR_PT_panel"
@@ -636,6 +742,8 @@ class MESHREPAIR_PT_panel(Panel):
                 box.label(text=line)
         elif runtime.message and (runtime.stage.startswith("Ошибка") or runtime.retry_available):
             box.operator("mesh_repair.details", icon="INFO")
+        if not runtime.busy and (runtime.operation == "check" or runtime.voxel_retry_available):
+            _draw_advice(box, context, width)
         column = layout.column()
         column.enabled = not runtime.busy
         column.prop(settings, "quality_mm")
@@ -687,6 +795,7 @@ _CLASSES = (
     MeshRepairRuntime,
     MESH_REPAIR_OT_repair_selected,
     MESH_REPAIR_OT_check_selected,
+    MESH_REPAIR_OT_apply_tolerance,
     MESH_REPAIR_OT_stop,
     MESH_REPAIR_OT_save_report,
     MESH_REPAIR_OT_view_deviation,
@@ -698,12 +807,19 @@ _CLASSES = (
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
+    bpy.app.handlers.depsgraph_update_post.append(_geometry_updated)
+    bpy.app.handlers.load_post.append(_forget_advice)
+    bpy.app.handlers.undo_post.append(_forget_advice)
     bpy.types.Scene.mesh_repair_settings = PointerProperty(type=MeshRepairSettings)
     bpy.types.WindowManager.mesh_repair_runtime = PointerProperty(type=MeshRepairRuntime)
 
 
 def unregister():
     global _ACTIVE, _CACHED_JOB_DIR, _LAST_REPAIR
+    bpy.app.handlers.depsgraph_update_post.remove(_geometry_updated)
+    bpy.app.handlers.load_post.remove(_forget_advice)
+    bpy.app.handlers.undo_post.remove(_forget_advice)
+    _forget_advice()
     heatmap.hide()
     _LAST_REPAIR = None
     if _ACTIVE is not None:

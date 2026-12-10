@@ -367,6 +367,21 @@ def main():
     assert abs(settings.quality_mm - .02) < 1e-6 and not settings.disable_cuda
     source = bpy.context.active_object
     assert len(source.data.polygons) > 190000
+    # Use a separate simple object to check installation, early completion and explicit application.
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    cube = bpy.context.active_object
+    assert bpy.ops.mesh_repair.check_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
+    runtime, cube_report = finish(addon, addon._ACTIVE)
+    hint = cube_report["tolerance_advice"]
+    assert hint["surface_mm"] == .04 and hint["elapsed_seconds"] < 5, hint
+    assert abs(settings.quality_mm-.02) < 1e-6
+    assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"}
+    assert abs(settings.quality_mm-.04) < 1e-6 and not runtime.busy
+    settings.quality_mm = .02
+    bpy.data.objects.remove(cube, do_unlink=True)
+    source.select_set(True)
+    bpy.context.view_layer.objects.active = source
+    assert not bpy.ops.mesh_repair.apply_tolerance.poll()
 
     # Invoke the installed operators. Background Blender has no interactive
     # event loop, so deliver the final timer explicitly after each worker exits.
@@ -391,7 +406,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.7.0" and report["engine_revision"] == "blender-1.7.0"
+    assert report["blender_addon_version"] == "1.8.0" and report["engine_revision"] == "blender-1.8.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

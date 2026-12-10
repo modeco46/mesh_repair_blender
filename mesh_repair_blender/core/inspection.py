@@ -2,7 +2,7 @@
 from pathlib import Path
 import time
 import numpy as np
-from .engine import Progress, diagnostics
+from .engine import Progress, Settings, diagnostics
 from .compute import capabilities, component_ids
 from .orientation import finite_vertices, prepare_orientation
 
@@ -41,7 +41,7 @@ def small_shell_faces(mesh, mm):
     return small
 
 
-def shell_summary(mesh, mm, *, component_count=None):
+def shell_summary(mesh, mm, *, component_count=None, geometry=None):
     from meshlib import mrmeshnumpy as mn
     mesh.pack()
     count = component_count
@@ -56,6 +56,8 @@ def shell_summary(mesh, mm, *, component_count=None):
         minimum[0], maximum[0] = list(box.min), list(box.max)
     else:
         groups = component_ids(mapping)
+        if geometry is not None:
+            geometry["groups"] = groups
         sizes = np.bincount(groups, minlength=count)
         adjacent = np.fromiter((int(mesh.topology.right(e)) for e in boundary), dtype=np.int32, count=boundary.count())
         open_edges = np.bincount(groups[adjacent], minlength=count)
@@ -79,23 +81,28 @@ def shell_summary(mesh, mm, *, component_count=None):
     return info, shells
 
 
-def describe_mesh(mesh, mm, callback=None):
-    info = diagnostics(mesh, mm, callback)
+def describe_mesh(mesh, mm, callback=None, *, geometry=None):
+    info = diagnostics(mesh, mm, callback, geometry=geometry)
     info.update(basic_info(mesh, mm))
     info['area_mm2'] = mesh.area()
     info['degenerate_faces'] = mm.findDegenerateFaces(mm.MeshPart(mesh)).count()
-    summary, shells = shell_summary(mesh, mm, component_count=info['components'])
+    summary, shells = shell_summary(mesh, mm, component_count=info['components'], geometry=geometry)
     info.update(summary)
     return info, shells
 
 
-def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None):
+def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None, *, settings=None, ready=None, on_valid=None):
+    from . import advice
     started = time.monotonic()
     tracker = Progress(progress)
     source, mesh, mm, loader = load(source, tracker)
-    info, shells = describe_mesh(mesh, mm, tracker.callback(30, 65, 'Диагностика исходника'))
+    if settings is None:
+        settings = Settings(collapse_coplanar=True, simplify_curved=True)
+    geometry = {}
+    info, shells = describe_mesh(mesh, mm, tracker.callback(30, 65, 'Диагностика исходника'), geometry=geometry)
     # Probe a working copy: Check does not replace the original mesh or file.
-    _, orientation = prepare_orientation(mesh, mm, tracker.callback(65, 95, 'Проверка согласованности ориентации'))
+    oriented, orientation = prepare_orientation(mesh, mm, tracker.callback(65, 95, 'Проверка согласованности ориентации'))
+    del oriented
     info.update(disoriented_edges=orientation['disoriented_edges'], non_finite_vertices=0,
                 skipped_faces=loader['skipped_faces'])
     warnings = []
@@ -107,11 +114,25 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None)
         warnings.append(f"Есть несогласованные рёбра. После согласования: {orientation['components_before']} → {orientation['components_after']} связных частей. Нажмите «Исправить сетку».")
     if info['components'] > len(shells):
         warnings.append(f"В таблице {len(shells)} крупнейших частей; общие числа включают все.")
-    tracker.update(100, 'Проверка завершена')
     emit(f"Проверка: {info['triangles']:,} треугольников; {info['components']} фрагментов; несогласованных рёбер {orientation['disoriented_edges']}.")
-    return {'operation': 'check', 'source': str(source), 'units': 'mm', 'checked': True,
+    report = {'operation': 'check', 'source': str(source), 'units': 'mm', 'checked': True,
             'info': info, 'shells': shells, 'loader': loader, 'warnings': warnings, 'orientation': orientation,
-            'acceleration': capabilities(), 'elapsed_seconds': time.monotonic()-started}
+            'acceleration': capabilities(settings.disable_cuda), 'elapsed_seconds': time.monotonic()-started}
+    report['tolerance_advice'] = advice.fallback()
+    tracker.update(96, 'Оценка допуска')
+    if ready is not None:
+        ready(report)
+    began = time.monotonic()
+    try:
+        report['tolerance_advice'] = advice.recommend(mesh, mm, settings, info, geometry, began + advice.BUDGET_SECONDS - .30, on_valid)
+    except advice._BudgetExpired:
+        pass
+    except Exception as exc:
+        report['tolerance_advice'] = dict(advice.fallback('measurement'), diagnostic=str(exc))
+    report['tolerance_advice']['elapsed_seconds'] = round(time.monotonic()-began, 3)
+    report['elapsed_seconds'] = time.monotonic()-started
+    tracker.update(100, 'Проверка завершена')
+    return report
 
 
 def export_preview(source, destination, progress=lambda event: None):

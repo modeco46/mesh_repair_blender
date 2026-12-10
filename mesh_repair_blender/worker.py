@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import time
 import traceback
 
@@ -51,9 +52,64 @@ class Channel:
         self.stream.close()
 
 
+def _supervise_check(command, args):
+    # No MeshLib import in this process. A native call may hold the GIL and
+    # ignore callbacks. Keep the completed inspection and bound only the advice.
+    marker = args.job_dir / "advice-start.json"
+    best = args.job_dir / "advice-best.json"
+    best.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    args.result_file.unlink(missing_ok=True)
+    process = subprocess.Popen(command)
+    job = None
+    try:
+        if os.name == "nt":
+            from core.windows_job import own_solver
+            job = own_solver(process)
+        while not marker.is_file() and process.poll() is None:
+            time.sleep(.035)
+        if not marker.is_file():
+            return process.wait()
+        clock = json.loads(marker.read_text(encoding="utf-8"))
+        timed_out = False
+        try:
+            process.wait(timeout=max(0., clock["start"] + clock["budget"] - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            process.wait()
+        if args.result_file.is_file() and (process.returncode == 0 or timed_out):
+            return 0
+        report_path = args.job_dir.parent / "report.json"
+        report = json.loads((args.job_dir / "inspection.json").read_text(encoding="utf-8"))
+        elapsed = min(clock["budget"], time.monotonic()-clock["start"])
+        reason = "time_budget" if timed_out else "measurement"
+        if best.is_file():
+            report["tolerance_advice"] = json.loads(best.read_text(encoding="utf-8"))
+            report["tolerance_advice"].update(confidence="limited", stop_reason=reason)
+        else:
+            report["tolerance_advice"]["reason"] = reason
+        report["tolerance_advice"]["elapsed_seconds"] = round(elapsed, 3)
+        report["elapsed_seconds"] += elapsed
+        _atomic_json(report_path, report)
+        channel = Channel(args.progress_file)
+        try:
+            channel.send("progress", {"percent": 100, "stage": "Проверка завершена"})
+        finally:
+            channel.close()
+        _atomic_json(args.result_file, {"status": "ok", "operation": "check", "report": str(report_path)})
+        return 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if job is not None:
+            job.Close()
+
+
 def main(argv=None) -> int:
-    if argv is None and "--" in sys.argv:
-        argv = sys.argv[sys.argv.index("--") + 1:]
+    if argv is None:
+        argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("check", "repair", "heatmap"))
     parser.add_argument("--source", required=True, type=Path)
@@ -64,8 +120,16 @@ def main(argv=None) -> int:
     parser.add_argument("--vertices", type=Path)
     parser.add_argument("--faces", type=Path)
     parser.add_argument("--distances", type=Path)
+    parser.add_argument("--inspection-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     args.job_dir.mkdir(parents=True, exist_ok=True)
+    if args.operation == "check" and not args.inspection_child:
+        prefix = [sys.executable]
+        if Path(sys.executable).stem.lower().startswith("blender"):
+            prefix += ["--background", "--factory-startup", "--python", __file__, "--"]
+        else:
+            prefix.append(__file__)
+        return _supervise_check([*prefix, *argv, "--inspection-child"], args)
     channel = Channel(args.progress_file)
     try:
         from core.engine import Settings, clean_json, run
@@ -82,8 +146,14 @@ def main(argv=None) -> int:
         elif args.operation == "check":
             from core.inspection import inspect_mesh
 
+            def ready(report):
+                _atomic_json(args.job_dir / "inspection.json", clean_json(report))
+                _atomic_json(args.job_dir / "advice-start.json",
+                             {"start": time.monotonic(), "budget": report["tolerance_advice"]["budget_seconds"]})
+
             report = inspect_mesh(args.source, lambda text: channel.send("log", text),
-                                  lambda event: channel.send("progress", event))
+                                  lambda event: channel.send("progress", event), settings=settings, ready=ready,
+                                  on_valid=lambda hint: _atomic_json(args.job_dir / "advice-best.json", clean_json(hint)))
         else:
             if args.vertices is None or args.faces is None:
                 raise ValueError("Result array paths are required for repair.")

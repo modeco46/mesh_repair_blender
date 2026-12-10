@@ -60,6 +60,34 @@ def main():
         assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
         runtime = context.window_manager.mesh_repair_runtime
         assert not runtime.busy and not runtime.stage.startswith("Ошибка"), runtime.message
+        if operation == "check":
+            settings = context.scene.mesh_repair_settings
+            hint = addon._current_advice(context)
+            assert hint and hint["surface_mm"] == .04, hint
+            assert abs(settings.quality_mm-.02) < 1e-7
+            events = []
+            addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
+            assert any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
+            source.select_set(False)
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()
+            source.select_set(True)
+            assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"}
+            assert abs(settings.quality_mm-.04) < 1e-7 and not runtime.busy
+            settings.quality_mm = .02
+            settings.simplify_curved = False
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()
+            settings.simplify_curved = True
+            # Stale voxel ETA must require a fresh repair preflight after applying a new value.
+            runtime.voxel_retry_available = True
+            assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"} and not runtime.voxel_retry_available
+            settings.quality_mm = .02
+            source.data.vertices[0].co.x += .125
+            source.data.update()
+            context.view_layer.update()
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()
+            source.data.vertices[0].co.x -= .125
+            source.data.update()
+            context.view_layer.update()
     result = runtime.result_object
     assert result != source and source.hide_get()
     assert not any(face.use_smooth for face in result.data.polygons)

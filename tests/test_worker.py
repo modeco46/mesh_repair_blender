@@ -49,3 +49,22 @@ def test_worker_failure_writes_downloadable_diagnostic_report(tmp_path):
     assert report["status"] == "error" and report["settings"]["quality_mm"] == .011
     assert report["error"] and report["traceback"] and report["last_progress"]
     assert report["log_tail"]
+
+
+def test_check_survives_a_host_that_denies_a_second_process(tmp_path, monkeypatch):
+    from mesh_repair_blender import worker
+
+    def denied(*args, **kwargs):
+        raise PermissionError("child job denied")
+
+    monkeypatch.setattr(worker, "_supervise_check", denied)
+    source, settings = tmp_path/"cube.stl", tmp_path/"settings.json"
+    mm.saveMesh(mm.makeCube(), source)
+    settings.write_text('{"disable_cuda": true}', encoding="utf-8")
+    result = tmp_path/"result.json"
+    assert worker.main(["check", "--source", str(source), "--settings", str(settings),
+                        "--job-dir", str(tmp_path/"job"), "--progress-file", str(tmp_path/"events"),
+                        "--result-file", str(result)]) == 0
+    report = json.loads(Path(json.loads(result.read_text())["report"]).read_text(encoding="utf-8"))
+    assert report["checked"] and report["info"]["triangles"] == 12
+    assert report["tolerance_advice"]["reason"] == "worker_unavailable"

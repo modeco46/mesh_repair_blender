@@ -60,7 +60,8 @@ def _supervise_check(command, args):
     best.unlink(missing_ok=True)
     marker.unlink(missing_ok=True)
     args.result_file.unlink(missing_ok=True)
-    process = subprocess.Popen(command)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    process = subprocess.Popen(command, creationflags=flags)
     job = None
     try:
         if os.name == "nt":
@@ -107,7 +108,7 @@ def _supervise_check(command, args):
             job.Close()
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, diagnostics_only=False) -> int:
     if argv is None:
         argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
     parser = argparse.ArgumentParser()
@@ -129,7 +130,12 @@ def main(argv=None) -> int:
             prefix += ["--background", "--factory-startup", "--python", __file__, "--"]
         else:
             prefix.append(__file__)
-        return _supervise_check([*prefix, *argv, "--inspection-child"], args)
+        try:
+            return _supervise_check([*prefix, *argv, "--inspection-child"], args)
+        except OSError:
+            # A restricted Windows host can forbid child processes or nested jobs.
+            # The original Blender worker can still run the ordinary inspection.
+            return main([*argv, "--inspection-child"], diagnostics_only=True)
     channel = Channel(args.progress_file)
     try:
         from core.engine import Settings, clean_json, run
@@ -152,7 +158,7 @@ def main(argv=None) -> int:
                              {"start": time.monotonic(), "budget": report["tolerance_advice"]["budget_seconds"]})
 
             report = inspect_mesh(args.source, lambda text: channel.send("log", text),
-                                  lambda event: channel.send("progress", event), settings=settings, ready=ready,
+                                  lambda event: channel.send("progress", event), settings=settings, ready=ready, measure_tolerance=not diagnostics_only,
                                   on_valid=lambda hint: _atomic_json(args.job_dir / "advice-best.json", clean_json(hint)))
         else:
             if args.vertices is None or args.faces is None:

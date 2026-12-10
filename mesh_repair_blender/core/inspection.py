@@ -91,7 +91,8 @@ def describe_mesh(mesh, mm, callback=None, *, geometry=None):
     return info, shells
 
 
-def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None, *, settings=None, ready=None, on_valid=None):
+def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None, *, settings=None, ready=None, on_valid=None,
+                 measure_tolerance=True):
     from . import advice
     started = time.monotonic()
     tracker = Progress(progress)
@@ -118,6 +119,10 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     report = {'operation': 'check', 'source': str(source), 'units': 'mm', 'checked': True,
             'info': info, 'shells': shells, 'loader': loader, 'warnings': warnings, 'orientation': orientation,
             'acceleration': capabilities(settings.disable_cuda), 'elapsed_seconds': time.monotonic()-started}
+    if not measure_tolerance:
+        report['tolerance_advice'] = dict(advice.fallback('worker_unavailable'), elapsed_seconds=0.)
+        tracker.update(100, 'Проверка завершена')
+        return report
     report['tolerance_advice'] = advice.fallback()
     tracker.update(96, 'Оценка допуска')
     if ready is not None:

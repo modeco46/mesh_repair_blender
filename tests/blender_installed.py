@@ -56,6 +56,14 @@ def check_large_repair(addon):
     bpy.ops.object.select_all(action='DESELECT')
     source.select_set(True)
     bpy.context.scene.mesh_repair_settings.quality_mm = .01
+    assert bpy.ops.mesh_repair.check_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
+    runtime, checked = finish(addon, addon._ACTIVE, timeout=180)
+    hint = checked["tolerance_advice"]
+    assert runtime.stage == "Готово" and checked["info"]["triangles"] == 2_159_998
+    assert 0 <= hint["elapsed_seconds"] <= 5.1 and hint["status"] in {"unavailable", "recommended"}, hint
+    assert abs(bpy.context.scene.mesh_repair_settings.quality_mm-.01) < 1e-6
+    print("INSTALLED_DENSE_ADVICE", hint["status"], hint["reason"], hint["surface_mm"],
+          hint["elapsed_seconds"], checked["elapsed_seconds"])
     assert bpy.ops.mesh_repair.repair_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
     runtime, report = finish(addon, addon._ACTIVE, timeout=420)
     assert runtime.stage == 'Готово', report.get('error', runtime.message)

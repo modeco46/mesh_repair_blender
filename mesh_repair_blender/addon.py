@@ -682,7 +682,7 @@ def _draw_advice(box, context, width):
     q = _advised_quality(context, advice)
     if q is None:
         message = {
-            "time_budget": "Допуск: недостаточно данных за 5 с",
+            "time_budget": "За 5 с недостаточно данных для оценки",
             "below_minimum": "Оценка ниже 0,001 мм",
             "flat": "Плоская поверхность без толщины",
             "precision": "Точности координат недостаточно",

@@ -127,13 +127,23 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     tracker.update(96, 'Оценка допуска')
     if ready is not None:
         ready(report)
+    def keep_tested(value):
+        report['tolerance_advice'] = dict(value, trials=list(value['trials']))
+        if on_valid is not None:
+            on_valid(report['tolerance_advice'])
+
     began = time.monotonic()
     try:
-        report['tolerance_advice'] = advice.recommend(mesh, mm, settings, info, geometry, began + advice.BUDGET_SECONDS - .30, on_valid)
+        report['tolerance_advice'] = advice.recommend(
+            mesh, mm, settings, info, geometry, began + advice.BUDGET_SECONDS - .30, keep_tested)
     except advice._BudgetExpired:
         pass
     except Exception as exc:
-        report['tolerance_advice'] = dict(advice.fallback('measurement'), diagnostic=str(exc))
+        hint = report['tolerance_advice']
+        if hint['status'] == 'recommended':
+            hint.update(confidence='limited', stop_reason='measurement', diagnostic=str(exc))
+        else:
+            report['tolerance_advice'] = dict(advice.fallback('measurement'), diagnostic=str(exc))
     report['tolerance_advice']['elapsed_seconds'] = round(time.monotonic()-began, 3)
     report['elapsed_seconds'] = time.monotonic()-started
     tracker.update(100, 'Проверка завершена')

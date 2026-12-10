@@ -163,3 +163,21 @@ def test_strict_setting_uses_bidirectional_bound_on_local_candidates(tmp_path, m
     monkeypatch.setattr(advice, "verify_surface_bound", checked)
     hint = inspect(tmp_path, groove(0.04, 4), strict_tolerance=True)
     assert calls and hint["surface_mm"] > 0 and hint["status"] == "recommended"
+
+
+def test_error_in_second_trial_keeps_first_verified_value(tmp_path, monkeypatch):
+    def native_error(mesh, mm, settings, info, geometry, deadline, keep):
+        keep(
+            dict(
+                status="recommended",
+                confidence="limited",
+                surface_mm=0.006,
+                voxel_mm=0.004,
+                trials=[dict(quality_mm=0.006, passed=True)],
+            )
+        )
+        raise ValueError("projection failed")
+
+    monkeypatch.setattr(advice, "recommend", native_error)
+    hint = inspect(tmp_path, mm.makeCube())
+    assert hint["surface_mm"] == 0.006 and hint["confidence"] == "limited" and hint["stop_reason"] == "measurement"

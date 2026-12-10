@@ -83,7 +83,7 @@ def _supervise_check(command, args):
             return 0
         report_path = args.job_dir.parent / "report.json"
         report = json.loads((args.job_dir / "inspection.json").read_text(encoding="utf-8"))
-        elapsed = min(clock["budget"], time.monotonic()-clock["start"])
+        elapsed = time.monotonic()-clock["start"]
         reason = "time_budget" if timed_out else "measurement"
         if best.is_file():
             report["tolerance_advice"] = json.loads(best.read_text(encoding="utf-8"))

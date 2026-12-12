@@ -485,6 +485,75 @@ def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit)
     return audit['accepted']
 
 
+def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, folder, deadline):
+    """Join the two reconstructed layers on working copies, with a source check."""
+    from .adaptive import check_deadline
+    from .engine import same_closed_surface_topology, topology_info
+    audit = report['surface_union']
+    attempt = {'method': 'shared_sheets', 'accepted': False, 'operands': [], 'joins': []}
+    audit['attempts'].append(attempt)
+    q = settings.quality_mm
+    layers = report['orientation']['shared_sheets']['layer_bodies']
+    parts = []
+    try:
+        for i, region in enumerate(regions):
+            check_deadline(deadline)
+            tracker.update(33+6*i/len(regions), 'Подготовка тел с общей поверхностью')
+            part = mesh.cloneRegion(region)
+            item = {'triangles_before': region.count()}
+            attempt['operands'].append(item)
+            if not part.volume() > 0:
+                raise ValueError('Оболочка не ограничивает объём.')
+            if region.count() > 512 and settings.simplify_curved:
+                part, _ = _condition_operand(part, mm, q, scale=3., audit=item)
+            before = topology_info(part, mm)
+            part, info = _clean(part, mm, settings, tracker, audit, folder, deadline)
+            if not same_closed_surface_topology(before, info):
+                raise ValueError('Изменилась топология отдельного тела.')
+            parts.append(part)
+        # Coincident sheets create zero-length Boolean edges in float32.
+        # Shift only the participating solids, from the same origin on retry.
+        slack = max(5e-5*sum(volumes), mesh.area()*q)
+        for fraction in (.08, .15):
+            check_deadline(deadline)
+            join = {'offset_mm': fraction*q, 'accepted': False}
+            attempt['joins'].append(join)
+            try:
+                tracker.update(40, 'Объединение тел с общей поверхностью')
+                moved = parts.copy()
+                for i in range(1, layers):
+                    direction = mm.Vector3f(math.cos(i*2.4), math.sin(i*2.4), .75 if i % 2 else -.75)
+                    moved[i] = mm.Mesh(parts[i])
+                    moved[i].transform(mm.AffineXf3f.translation(direction*(fraction*q/1.25)))
+                params = mm.UniteManyMeshesParams()
+                params.mergeOnFail = params.forceCut = params.useRandomShifts = False
+                params.progressCb = lambda _: time.monotonic() < deadline
+                raw = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(moved), params)
+                check_deadline(deadline)
+                # Collapse zero-length edges and tiny slivers before local
+                # intersection repair. Keep genus and component count.
+                seam = None
+                if not settings.simplify_curved:
+                    seam = mm.findDegenerateFaces(mm.MeshPart(raw)) | mm.findSelfCollidingTrianglesBS(mm.MeshPart(raw))
+                candidate, distance = _condition_operand(raw, mm, q, scale=.5, region=seam)
+                join['seam_distance_mm'] = distance
+                candidate, info = _clean(candidate, mm, settings, tracker, audit, folder, deadline)
+                if not max(volumes)-slack <= info['signed_volume_mm3'] <= sum(volumes)+slack:
+                    raise ValueError('Объём объединения вышел за границы объёмов операндов.')
+                check_deadline(deadline)
+                fidelity = surface_fidelity(source, candidate, mm, q, audit['acceleration'])
+                join['fidelity'] = fidelity
+                if not fidelity['accepted']:
+                    raise ValueError('Наружная поверхность не прошла проверку допуска.')
+                join['accepted'] = attempt['accepted'] = True
+                return candidate, info
+            except (RuntimeError, ValueError) as exc:
+                join['reason'] = str(exc)
+    except (RuntimeError, ValueError, OSError, MemoryError, subprocess.TimeoutExpired) as exc:
+        attempt['reason'] = str(exc)
+    return None, None
+
+
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None):
     from .engine import DENSE_MESH_FACES, clean_json, valid
     started = time.monotonic()
@@ -500,6 +569,13 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
     single = info['components'] == 1
     regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
+    if source is not None and report.get('orientation', {}).get('method') == 'shared_sheets':
+        result, checked = _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, folder, deadline)
+        if result is not None:
+            item.update(accepted=True, method='shared_sheets', elapsed_seconds=time.monotonic()-started)
+            report['algorithm'] = 'surface_solid_union'
+            tracker.checkpoint({'surface_union': clean_json(item)})
+            return result, checked
     parts = []
     overlap = None
     for route in ('repair_operands', 'restore_operands', 'exterior_arrangement'):
@@ -592,7 +668,8 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                         and after['components'] == 1 and after['signed_volume_mm3'] < volumes[0]-slack):
                     overlap = candidate, after
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')
-            check = attempt['fidelity'] = surface_fidelity(mesh, candidate, mm, settings.quality_mm, item['acceleration'])
+            original = source if source is not None and report.get('orientation', {}).get('method') == 'shared_sheets' else mesh
+            check = attempt['fidelity'] = surface_fidelity(original, candidate, mm, settings.quality_mm, item['acceleration'])
             if not check['accepted'] or not valid(after):
                 if valid(after) and source is not None:
                     _test_larger_step(source, candidate, check, mm, settings, report, deadline)

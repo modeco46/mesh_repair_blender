@@ -17,7 +17,7 @@ def finite_vertices(verts):
         raise ValueError(f'В координатах сетки обнаружены NaN/inf: {count} вершин. Исправьте координаты в исходном файле.')
 
 
-def clean_triangles(verts, faces, *, keep_coincident_faces=False):
+def clean_triangles(verts, faces):
     """Weld exact coordinates, then remove null and repeated triangles before building adjacency."""
     finite_vertices(verts)
     unique, inverse = np.unique(verts, axis=0, return_inverse=True)
@@ -32,13 +32,11 @@ def clean_triangles(verts, faces, *, keep_coincident_faces=False):
         welded = welded[keep]
     if not len(welded):
         raise ValueError('Все треугольники имеют нулевую площадь.')
-    duplicates = 0
-    if not keep_coincident_faces:
-        keys = np.sort(welded, axis=1).view(np.dtype((np.void, 3 * welded.itemsize))).ravel()
-        _, indices = np.unique(keys, return_index=True)
-        duplicates = len(welded) - len(indices)
-        if duplicates:
-            welded = welded[np.sort(indices)]  # Retain the original winding and ordering.
+    keys = np.sort(welded, axis=1).view(np.dtype((np.void, 3 * welded.itemsize))).ravel()
+    _, indices = np.unique(keys, return_index=True)
+    duplicates = len(welded) - len(indices)
+    if duplicates:
+        welded = welded[np.sort(indices)]  # Retain the original winding and ordering.
     return unique, welded, degenerate, duplicates
 
 
@@ -140,7 +138,25 @@ def orient_consistently(verts, faces):
                  'negative_closed_components': int(np.count_nonzero(closed & (volume < 0)))}
 
 
-def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0):
+def _boundary(mesh):
+    topology = mesh.topology
+    if topology.isClosed():
+        return (0, 0)
+    return topology.findNumHoles(), topology.findLeftBdEdges().count()
+
+
+def _opens_surface(before, candidate, report, operation):
+    """A smaller face count does not justify turning shared edges into open rims."""
+    after = _boundary(candidate)
+    if after[0] <= before[0] and after[1] <= before[1]:
+        return False
+    report.setdefault('rejected_edits', []).append({
+        'operation': operation, 'reason': 'increased_boundary', 'holes_before': before[0], 'holes_after': after[0],
+        'boundary_edges_before': before[1], 'boundary_edges_after': after[1]})
+    return True
+
+
+def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0, *, sheet_settings=None):
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
     mesh = mm.Mesh(mesh)
@@ -148,13 +164,40 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0)
     before = mm.MeshComponents.getNumComponents(mm.MeshPart(mesh))
     verts, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
     finite_vertices(verts)
+    boundary = _boundary(mesh)
     progress(.05)
-    # Separate closed solids can share a complete interface. Removing just one
-    # side opens a solid; the Boolean stage owns such interfaces.
-    verts, faces, degenerate, duplicates = clean_triangles(
-        verts, faces, keep_coincident_faces=before > 1 and mesh.topology.isClosed())
+    sheets = {}
+    if sheet_settings is not None:
+        from .sheets import separate
+        try:
+            recovered = separate(mesh, mm, sheet_settings.quality_mm, sheet_settings.remove_small_shells, sheets)
+        except (RuntimeError, ValueError, MemoryError) as exc:
+            sheets['reason'] = str(exc)
+            recovered = None
+        if recovered is not None:
+            mesh = recovered
+            sheets['accepted'] = True
+    # MeshLib already has consistent halfedges inside each closed body. At
+    # coincident interfaces, welding by coordinates discards that pairing.
+    # Keep even collinear connector faces until the topology-aware solid solver.
+    if sheets.get('accepted') or (before > 1 and not boundary[0] and mesh.topology.checkValidity()):
+        flipped = sheets['flipped'] if sheets.get('accepted') else orient_closed_components(mesh, mm)
+        after = sheets.get('bodies', before)
+        progress(1)
+        return mesh, {'accepted': True, 'method': 'shared_sheets' if sheets.get('accepted') else 'closed_indexed_bodies',
+                      'shared_sheets': sheets, 'partial': False,
+                      'conflicting_faces': 0, 'unoriented_components': 0, 'unoriented_component_faces': [],
+                      'disoriented_edges': 0, 'components': after, 'closed_components': after,
+                      'open_components': 0, 'nonmanifold_edges': None, 'negative_closed_components': flipped,
+                      'components_before': before, 'components_after': after, 'closed_after': True,
+                      'removed_degenerate_faces': 0, 'removed_duplicate_faces': 0,
+                      'approximate_weld_mm': weld_tolerance, 'approximate_weld_united_vertices': 0,
+                      'elapsed_seconds': time.monotonic()-started}
+    verts, faces, degenerate, duplicates = clean_triangles(verts, faces)
     progress(.3)
     faces, report = orient_consistently(verts, faces)
+    if sheets:
+        report['shared_sheets'] = dict(sheets, accepted=False)
     report.update(components_before=before, components_after=before,
                   removed_degenerate_faces=0, removed_duplicate_faces=0, approximate_weld_mm=weld_tolerance)
     progress(.7)
@@ -167,17 +210,28 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0)
             report.update(accepted=False, reason='orientation_rebuild_dropped_faces')
         else:
             after = mm.MeshComponents.getNumComponents(mm.MeshPart(candidate))
-            if after < before or report['disoriented_edges'] or report['negative_closed_components'] or degenerate or duplicates or (candidate.topology.isClosed() and not mesh.topology.isClosed()):
+            if _opens_surface(boundary, candidate, report, 'triangle_cleanup'):
+                # Rebuilding from triangle coordinates can tear a closed fan
+                # or leave a single skin of a duplicated internal interface.
+                report.update(method='preserve_connectivity', retained_degenerate_faces=degenerate,
+                              retained_duplicate_faces=duplicates,
+                              negative_closed_components=orient_closed_components(mesh, mm))
+            elif after < before or report['disoriented_edges'] or report['negative_closed_components'] or degenerate or duplicates or (candidate.topology.isClosed() and not mesh.topology.isClosed()):
                 mesh = candidate
                 mesh.pack()
                 report.update(removed_degenerate_faces=degenerate, removed_duplicate_faces=duplicates)
-            if weld_tolerance:
+            if weld_tolerance and not mesh.topology.isClosed():
                 count_before = mesh.topology.numValidFaces()
-                united = mm.uniteCloseVertices(mesh, weld_tolerance)
+                welded = mm.Mesh(mesh)
+                united = mm.uniteCloseVertices(welded, weld_tolerance)
                 report['approximate_weld_united_vertices'] = united
                 if united:
-                    mesh, followup = prepare_orientation(mesh, mm)
-                    report['approximate_weld_followup'] = followup
+                    welded, followup = prepare_orientation(welded, mm)
+                    if _opens_surface(_boundary(mesh), welded, report, 'approximate_weld'):
+                        report['approximate_weld_united_vertices'] = 0
+                    else:
+                        mesh = welded
+                        report['approximate_weld_followup'] = followup
                 report['approximate_weld_removed_faces'] = count_before-mesh.topology.numValidFaces()
             report['components_after'] = mm.MeshComponents.getNumComponents(mm.MeshPart(mesh))
             report['closed_after'] = mesh.topology.isClosed()

@@ -1936,7 +1936,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.1',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.2',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1970,9 +1970,15 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         report['warnings'].append(f'Загрузчик пропустил непригодные грани: {skipped.value}. Проверьте форму результата.')
     # Keep the loaded source for final one-way deviation, not just the preconditioned mesh.
     reference = mm.Mesh(mesh)
+    # The STL reader splits vertex fans at shared edges. Try to recover
+    # the original solids before deduplication or filling their apparent rims.
+    try_sheets = (duplicated.value and not settings.strict_tolerance
+                  and not settings.request_voxel_fallback and settings.union_max_seconds > 0)
     mesh, orientation = prepare_orientation(mesh, mm,
         tracker.callback(5, 12, 'Согласование ориентации'),
-        settings.quality_mm*.1 if settings.weld_close_vertices else 0)
+        settings.quality_mm*.1 if settings.weld_close_vertices else 0,
+        sheet_settings=settings if try_sheets else None)
+    shared_sheets = orientation.get('method') == 'shared_sheets'
     report['orientation'] = orientation
     report['steps'].append({'name': 'Согласование ориентации', **orientation})
     emit(f"Ориентация: несогласованных рёбер {orientation['disoriented_edges']}; фрагментов {orientation['components_before']} → {orientation['components_after']}; {orientation['elapsed_seconds']:.2f} с.")
@@ -2062,6 +2068,12 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         report['local_repair'] = {'attempted': False, 'accepted': False, 'reason': 'relief_backing_verified'}
         if dense_input:
             report['dense_routing'].update(needs_voxels=False, surface_route='relief_backing')
+    elif shared_sheets:
+        # The recovered sheets intentionally share faces. Enumerating
+        # their coincident pairs cannot tell us how to repair either solid.
+        info = dict(info, self_intersecting_faces=None, collision_check='shared_faces')
+        repaired = after = None
+        report['local_repair'] = {'attempted': False, 'accepted': False, 'reason': 'shared_faces'}
     elif dense_input:
         # A closed valid surface can avoid voxels altogether. The null output
         # tells MeshLib to stop at the first collision instead of listing pairs.
@@ -2160,7 +2172,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if repaired is None and info['closed'] and info['topology_valid'] and not settings.request_voxel_fallback:
         # A first collision already proves a dense assembly needs union. Enumerating
         # all global collision pairs before inspecting its operands can be quadratic.
-        if info['components'] > 1 and not dense_input:
+        if info['components'] > 1 and not dense_input and not shared_sheets:
             if info['components'] <= 32:
                 repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit)
             else:

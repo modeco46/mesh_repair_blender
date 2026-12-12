@@ -161,6 +161,89 @@ def _fixed_rim_retry(work, edge, edges, mm, job, deadline):
             return None
 
 
+def _batch_small_rims(mesh, mm, loops, excluded, diameter_limit, deadline, report):
+    """Triangulate short, disjoint rims on one copy. Keep the serial path for all other edits."""
+    from meshlib import mrmeshnumpy as mn
+    start = time.monotonic()
+    if len(loops)-len(excluded) < 8 or start >= deadline:
+        return mesh
+    vertices = mn.getNumpyVerts(mesh)
+    used = set()
+    rims = {}
+    for i, edge in enumerate(loops):
+        if i in excluded or mesh.topology.left(edge).valid():
+            continue
+        if i % 128 == 0 and time.monotonic() >= deadline:
+            return mesh
+        loop = mm.trackRightBoundaryLoop(mesh.topology, edge)
+        if len(loop) not in (3, 4):
+            continue
+        ids = [int(mesh.topology.org(e)) for e in loop]
+        if len(set(ids)) != len(ids) or not used.isdisjoint(ids):
+            continue
+        points = vertices[ids]
+        if np.linalg.norm(np.ptp(points, axis=0)) > diameter_limit:
+            continue
+        used.update(ids)
+        rims[i] = ids
+    if len(rims) < 8:
+        return mesh
+    audit = report['batch_small_rims'] = {'attempted': len(rims), 'filled': 0}
+    try:
+        for _ in range(2):
+            if not rims or time.monotonic() >= deadline:
+                return mesh
+            candidate = mm.Mesh(mesh)
+            edges = mm.std_vector_Id_EdgeTag()
+            for i in rims:
+                edges.append(loops[i])
+            params = mm.FillHoleParams()
+            params.smoothBd = False
+            mm.fillHoles(candidate, edges, params)
+            patch = candidate.topology.getValidFaces() - mesh.topology.getValidFaces()
+            if (patch.count() != sum(len(ids)-2 for ids in rims.values())
+                    or not candidate.topology.checkValidity()
+                    or candidate.topology.findNumHoles() != mesh.topology.findNumHoles()-len(rims)
+                    or not np.array_equal(mn.getNumpyVerts(candidate), vertices)):
+                audit['reason'] = 'unexpected_triangulation'
+                return mesh
+            # Every triangle must use just the vertices of one original rim.
+            # Test all new faces together, including contacts between patches.
+            owner = np.full(len(vertices), -1, dtype=np.int32)
+            for i, ids in rims.items():
+                owner[ids] = i
+            added = np.fromiter((int(f) for f in patch), dtype=np.intp, count=patch.count())
+            faces = mn.getNumpyFaces(candidate.topology)[added]
+            labels = owner[faces]
+            if (np.any(labels < 0) or not np.all(labels == labels[:, :1])
+                    or any(not candidate.topology.left(loops[i]).valid() for i in rims)):
+                audit['reason'] = 'mixed_contours'
+                return mesh
+            points = vertices[faces]
+            normals = np.cross(points[:, 1]-points[:, 0], points[:, 2]-points[:, 0])
+            invalid = ~np.any(normals != 0, axis=1)
+            hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)) & patch
+            if hits.any():
+                invalid |= np.isin(added, [int(f) for f in hits])
+            if invalid.any():
+                # Rebuild only the safe subset from the untouched mesh. Leave
+                # ambiguous holes to the existing per-rim validation and retry.
+                for i in np.unique(labels[invalid, 0]):
+                    rims.pop(int(i))
+                continue
+            audit['filled'] = len(rims)
+            report['filled'] += len(rims)
+            report['details'].append({'method': 'fixed_rim_batch', 'holes': [i+1 for i in rims],
+                                      'accepted': True, 'patch_triangles': patch.count()})
+            excluded.update(rims)
+            return candidate
+    except (RuntimeError, ValueError, MemoryError) as exc:
+        audit['reason'] = str(exc)
+    finally:
+        audit['elapsed_seconds'] = time.monotonic()-start
+    return mesh
+
+
 def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=lambda text: None,
                       max_diameter_mm=10.0, max_boundary_edges=2048,
                       max_patch_faces=50000, time_budget_seconds=60.0,
@@ -194,6 +277,9 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
         except (RuntimeError, ValueError) as exc:
             item.update(reason='planar_group_rejected', detail=str(exc))
             report['rejected'] += len(indices)
+    if max_boundary_edges >= 4 and max_patch_faces >= 2:
+        work = _batch_small_rims(work, mm, loops, grouped, min(target_edge, max_diameter_mm),
+                                started+time_budget_seconds, report)
     for index, edge in enumerate(loops):
         if index in grouped:
             continue

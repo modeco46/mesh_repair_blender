@@ -458,11 +458,12 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
         return candidate, info
 
 
-def _verify_overlap(union, exterior, mm, original_volume, slack, q, audit):
+def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit):
     """Cross-check two definitions of the solid before discounting multiply covered volume."""
-    from .engine import diagnostics, same_closed_surface_topology, valid
+    from .engine import same_closed_surface_topology, valid
+    from .reduction import vertex_displacement_bound
     candidate, after = union
-    reference = diagnostics(exterior, mm)
+    exterior, reference = hull
     volume = reference['signed_volume_mm3']
     difference = abs(volume - after['signed_volume_mm3'])
     audit.update(accepted=False, input_volume_mm3=original_volume, union_volume_mm3=after['signed_volume_mm3'],
@@ -471,8 +472,16 @@ def _verify_overlap(union, exterior, mm, original_volume, slack, q, audit):
             or not same_closed_surface_topology(reference, after)
             or max(volume, after['signed_volume_mm3']) >= original_volume - slack or difference > slack):
         return False
+    # CGAL vertices are rounded to float32. Accept seam cleanup only if
+    # connectivity is identical and its displacement fits in the SAME budget.
+    movement = 0.
+    if raw_hull is not exterior:
+        proof = audit['hull_cleanup'] = vertex_displacement_bound(raw_hull, exterior, .5*q)
+        if not proof['verified']:
+            return False
+        movement = float(proof['upper_bound_mm'])
     distance = math.sqrt(mm.findMaxDistanceSq(mm.MeshPart(candidate), mm.MeshPart(exterior)))
-    audit.update(distance_mm=distance, limit_mm=q, accepted=math.isfinite(distance) and distance <= q)
+    audit.update(distance_mm=distance, limit_mm=q, accepted=math.isfinite(distance) and distance + movement <= q)
     return audit['accepted']
 
 
@@ -561,24 +570,24 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
                 candidate = _exact(mesh, 'exterior', mm, folder, deadline)
+            raw_hull = candidate if route == 'exterior_arrangement' and overlap is not None else None
+            if after is None:
+                candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
             verified_overlap = False
             slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
-            if route == 'exterior_arrangement' and overlap is not None:
-                # Signed volume counts a self-overlap twice. Reuse the normal
-                # fallback, checking the untouched outer hull BEFORE any cleanup
-                # against the independently built positive-winding union.
+            if raw_hull is not None and after['signed_volume_mm3'] < volumes[0]-slack:
+                # Signed volume counts a self-overlap twice. Cross-check the
+                # positive-winding union against the normal outer hull fallback.
                 from .adaptive import check_deadline, retry
                 with retry(report, 'verify_overlap_volume', deadline) as (trial, stop):
                     if trial is not None:
-                        verified_overlap = _verify_overlap(overlap, candidate, mm, volumes[0], slack,
+                        verified_overlap = _verify_overlap(overlap, (candidate, after), raw_hull, mm, volumes[0], slack,
                                                            settings.quality_mm, trial)
                         check_deadline(stop)
                         if verified_overlap:
                             candidate, after = overlap
-            if after is None:
-                candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
             if not verified_overlap and not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
-                if (single and route != 'exterior_arrangement' and info['triangles'] < DENSE_MESH_FACES
+                if (single and route != 'exterior_arrangement'
                         and item['operands'][0]['has_self_intersection'] and valid(after)
                         and after['components'] == 1 and after['signed_volume_mm3'] < volumes[0]-slack):
                     overlap = candidate, after

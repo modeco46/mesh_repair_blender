@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
-from crossing_fixture import crossed_tube
+from crossing_fixture import crossed_tube, rosette
 from mesh_repair_blender.core import checked_repair as checked, engine, inspection, surface_union
 
 
@@ -59,16 +59,47 @@ def test_checked_surface_is_valid_and_matches_only_identical_input(tmp_path, mon
     assert info['triangles'] < len(faces)
 
 
+@pytest.mark.parametrize(('lobes', 'scale'), [(3, 1.), (3, 12.), (5, 3.)])
+def test_multiple_crossings_at_different_scales(tmp_path, lobes, scale):
+    points, faces = rosette(lobes)
+    source = tmp_path/'source.stl'
+    mm.saveMesh(mn.meshFromFacesVerts(faces, scale*points), source)
+    settings = engine.Settings(.002*scale, disable_cuda=True, restore_sharp_edges=False, simplify_curved=True,
+                               weld_close_vertices=True, collapse_coplanar=True)
+    report = engine.run(source, settings=settings, work_dir=tmp_path/'job', surface_only=True,
+                        array_output=(tmp_path/'v.npy', tmp_path/'f.npy'))
+    assert report['surface_union']['method'] == 'union_verified_by_exterior'
+    assert engine.valid(report['after']) and report['after']['components'] == 1
+    assert report['source_deviation']['max_deviation_mm'] <= settings.quality_mm
+
+
 def test_overlap_cannot_excuse_a_displaced_or_incomplete_reference():
     mesh = mm.makeCube()
     pair = mesh, engine.diagnostics(mesh, mm)
     volume = mesh.volume()
-    assert not surface_union._verify_overlap(pair, mesh, mm, volume, .01, .002, {})
+    assert not surface_union._verify_overlap(pair, pair, mesh, mm, volume, .01, .002, {})
     shifted = mm.Mesh(mesh)
     shifted.transform(mm.AffineXf3f.translation(mm.Vector3f(.02, 0, 0)))
-    assert not surface_union._verify_overlap(pair, shifted, mm, 2*volume, .01, .002, {})
+    other = shifted, engine.diagnostics(shifted, mm)
+    assert not surface_union._verify_overlap(pair, other, shifted, mm, 2*volume, .01, .002, {})
     shifted.deleteFaces(mn.faceBitSetFromBools(np.arange(12) == 0))
-    assert not surface_union._verify_overlap(pair, shifted, mm, 2*volume, .01, .002, {})
+    other = shifted, engine.diagnostics(shifted, mm)
+    assert not surface_union._verify_overlap(pair, other, shifted, mm, 2*volume, .01, .002, {})
+    assert not surface_union._verify_overlap(pair, pair, shifted, mm, 2*volume, .01, .002, {})
+
+
+@pytest.mark.parametrize(('shift', 'accepted'), [(.0003, True), (.0009, False), (.0011, False)])
+def test_hull_cleanup_shares_the_budget_with_surface_difference(shift, accepted):
+    mesh = mm.makeCube()
+    reference = mm.Mesh(mesh)
+    reference.transform(mm.AffineXf3f.translation(mm.Vector3f(.0013, 0, 0)))
+    raw = mm.Mesh(reference)
+    raw.transform(mm.AffineXf3f.translation(mm.Vector3f(shift, 0, 0)))
+    pair = mesh, engine.diagnostics(mesh, mm)
+    hull = reference, engine.diagnostics(reference, mm)
+    audit = {}
+    assert surface_union._verify_overlap(pair, hull, raw, mm, 2*mesh.volume(), .01, .002, audit) is accepted
+    assert bool(audit['hull_cleanup']['verified']) is (shift <= .001)
 
 
 def test_surface_only_inspection_never_launches_voxels(tmp_path, monkeypatch):

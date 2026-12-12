@@ -160,14 +160,21 @@ def main(argv=None, *, diagnostics_only=False) -> int:
 
             report = inspect_mesh(args.source, lambda text: channel.send("log", text),
                                   lambda event: channel.send("progress", event), settings=settings, ready=ready, measure_tolerance=not diagnostics_only,
+                                  trial_dir=args.job_dir,
                                   on_valid=lambda hint: _atomic_json(args.job_dir / "advice-best.json", clean_json(hint)))
         else:
             if args.vertices is None or args.faces is None:
                 raise ValueError("Result array paths are required for repair.")
-            report = run(args.source, settings=settings, emit=lambda text: channel.send("log", text),
-                         progress=lambda event: channel.send("progress", event), work_dir=args.job_dir,
-                         checked_advice=checked_advice, array_output=(args.vertices, args.faces),
-                         checkpoint=lambda data: channel.send("diagnostic", data))
+            from core.checked_repair import reuse_result
+            outputs = (args.vertices, args.faces)
+            report = reuse_result(args.source, settings, checked_advice, args.job_dir, outputs)
+            if report is None:
+                report = run(args.source, settings=settings, emit=lambda text: channel.send("log", text),
+                             progress=lambda event: channel.send("progress", event), work_dir=args.job_dir,
+                             checked_advice=checked_advice, array_output=outputs,
+                             checkpoint=lambda data: channel.send("diagnostic", data))
+            else:
+                channel.send("progress", {"percent": 100, "stage": "Передача проверенной сетки"})
         report = clean_json(report)
         report_path = args.job_dir.parent / "report.json"
         _atomic_json(report_path, report)

@@ -458,6 +458,24 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
         return candidate, info
 
 
+def _verify_overlap(union, exterior, mm, original_volume, slack, q, audit):
+    """Cross-check two definitions of the solid before discounting multiply covered volume."""
+    from .engine import diagnostics, same_closed_surface_topology, valid
+    candidate, after = union
+    reference = diagnostics(exterior, mm)
+    volume = reference['signed_volume_mm3']
+    difference = abs(volume - after['signed_volume_mm3'])
+    audit.update(accepted=False, input_volume_mm3=original_volume, union_volume_mm3=after['signed_volume_mm3'],
+                 exterior_volume_mm3=volume, difference_mm3=difference, limit_mm3=slack)
+    if (not valid(reference) or not valid(after) or reference['components'] != 1
+            or not same_closed_surface_topology(reference, after)
+            or max(volume, after['signed_volume_mm3']) >= original_volume - slack or difference > slack):
+        return False
+    distance = math.sqrt(mm.findMaxDistanceSq(mm.MeshPart(candidate), mm.MeshPart(exterior)))
+    audit.update(distance_mm=distance, limit_mm=q, accepted=math.isfinite(distance) and distance <= q)
+    return audit['accepted']
+
+
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None):
     from .engine import DENSE_MESH_FACES, clean_json, valid
     started = time.monotonic()
@@ -474,6 +492,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
     regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
     parts = []
+    overlap = None
     for route in ('repair_operands', 'restore_operands', 'exterior_arrangement'):
         if route == 'restore_operands':
             restore = [i for i, op in enumerate(item['operands']) if op.get('early_conditioning')]
@@ -542,10 +561,27 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
                 candidate = _exact(mesh, 'exterior', mm, folder, deadline)
+            verified_overlap = False
+            slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
+            if route == 'exterior_arrangement' and overlap is not None:
+                # Signed volume counts a self-overlap twice. Reuse the normal
+                # fallback, checking the untouched outer hull BEFORE any cleanup
+                # against the independently built positive-winding union.
+                from .adaptive import check_deadline, retry
+                with retry(report, 'verify_overlap_volume', deadline) as (trial, stop):
+                    if trial is not None:
+                        verified_overlap = _verify_overlap(overlap, candidate, mm, volumes[0], slack,
+                                                           settings.quality_mm, trial)
+                        check_deadline(stop)
+                        if verified_overlap:
+                            candidate, after = overlap
             if after is None:
                 candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
-            slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
-            if not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
+            if not verified_overlap and not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
+                if (single and route != 'exterior_arrangement' and info['triangles'] < DENSE_MESH_FACES
+                        and item['operands'][0]['has_self_intersection'] and valid(after)
+                        and after['components'] == 1 and after['signed_volume_mm3'] < volumes[0]-slack):
+                    overlap = candidate, after
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')
             check = attempt['fidelity'] = surface_fidelity(mesh, candidate, mm, settings.quality_mm, item['acceleration'])
             if not check['accepted'] or not valid(after):
@@ -553,7 +589,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     _test_larger_step(source, candidate, check, mm, settings, report, deadline)
                 raise ValueError('Наружная поверхность не прошла проверку допуска.')
             adaptive = route != 'exterior_arrangement' and any(op.get('adaptive_conditioning') for op in item['operands'])
-            if adaptive and source is not None:
+            if (adaptive or verified_overlap) and source is not None:
                 from .adaptive import measure_exterior
                 measured = measure_exterior(source, candidate, mm, settings.quality_mm, report, 'before_reduction')
                 if measured is None:
@@ -562,6 +598,8 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             item.update(accepted=True, method=route, elapsed_seconds=time.monotonic()-started)
             if adaptive:
                 item['adaptive_conditioning'] = True
+            if verified_overlap:
+                item['method'] = 'union_verified_by_exterior'
             attempt['accepted'] = True
             report['algorithm'] = 'surface_solid_union'
             tracker.checkpoint({'surface_union': clean_json(item)})

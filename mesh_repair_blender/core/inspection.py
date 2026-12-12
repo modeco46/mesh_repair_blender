@@ -92,7 +92,7 @@ def describe_mesh(mesh, mm, callback=None, *, geometry=None):
 
 
 def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None, *, settings=None, ready=None, on_valid=None,
-                 measure_tolerance=True):
+                 measure_tolerance=True, trial_dir=None):
     from . import advice
     started = time.monotonic()
     tracker = Progress(progress)
@@ -145,6 +145,13 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
             hint.update(confidence='limited', stop_reason='measurement', diagnostic=str(exc))
         else:
             report['tolerance_advice'] = dict(advice.fallback('measurement'), diagnostic=str(exc))
+    if trial_dir is not None:
+        from .checked_repair import try_surface
+        try:
+            report['tolerance_advice'] = try_surface(source, info, report['tolerance_advice'], settings, trial_dir,
+                                                    tracker, began + advice.BUDGET_SECONDS - .30, on_valid)
+        except Exception as exc:
+            report['tolerance_advice']['surface_trial'] = {'status': 'unavailable', 'reason': str(exc)}
     report['tolerance_advice']['elapsed_seconds'] = round(time.monotonic()-began, 3)
     report['elapsed_seconds'] = time.monotonic()-started
     tracker.update(100, 'Проверка завершена')

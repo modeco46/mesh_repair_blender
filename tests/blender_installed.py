@@ -63,7 +63,9 @@ def check_large_repair(addon):
     assert 0 <= hint["elapsed_seconds"] <= hint["budget_seconds"] + .2 and hint["budget_seconds"] == 12, hint
     assert hint["curve"]["scope"] == "spatial_sample" and hint["curve"]["counted_faces"] < 50000, hint
     assert hint["current"]["voxel_ratio"] > 0 and hint["surface_mm"] >= .002, hint
-    assert abs(bpy.context.scene.mesh_repair_settings.quality_mm-.01) < 1e-6
+    if hint.get("applied_on_check"):
+        assert abs(bpy.context.scene.mesh_repair_settings.quality_mm - hint["surface_mm"]) < 1e-6
+    bpy.context.scene.mesh_repair_settings.quality_mm = .01  # Exercise a manual override.
     print("INSTALLED_DENSE_ADVICE", hint["status"], hint["reason"], hint["surface_mm"],
           hint["elapsed_seconds"], checked["elapsed_seconds"])
     assert bpy.ops.mesh_repair.repair_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
@@ -382,14 +384,15 @@ def main():
     assert abs(settings.quality_mm - .02) < 1e-6 and not settings.disable_cuda
     source = bpy.context.active_object
     assert len(source.data.polygons) > 190000
-    # Use a separate simple object to check installation, early completion and explicit application.
+    # Use a separate simple object to check installation, early completion and automatic application.
     bpy.ops.mesh.primitive_cube_add(size=2)
     cube = bpy.context.active_object
     assert bpy.ops.mesh_repair.check_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
     runtime, cube_report = finish(addon, addon._ACTIVE)
     hint = cube_report["tolerance_advice"]
     assert hint["surface_mm"] == .04 and hint["elapsed_seconds"] < 5, hint
-    assert abs(settings.quality_mm-.02) < 1e-6
+    assert hint["applied_on_check"] and abs(settings.quality_mm-.04) < 1e-6
+    settings.quality_mm = .02
     assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"}
     assert abs(settings.quality_mm-.04) < 1e-6 and not runtime.busy
     settings.quality_mm = .02
@@ -421,7 +424,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.0" and report["engine_revision"] == "blender-1.9.0"
+    assert report["blender_addon_version"] == "1.9.1" and report["engine_revision"] == "blender-1.9.1"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

@@ -35,6 +35,47 @@ class Layout:
         return record
 
 
+def check_crossed_tube(addon, context, operator):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from crossing_fixture import crossed_tube
+
+    bpy.ops.object.select_all(action="DESELECT")
+    vertices, faces = crossed_tube()
+    mesh = bpy.data.meshes.new("tube")
+    mesh.from_pydata(vertices.tolist(), [], faces.tolist())
+    source = bpy.data.objects.new("tube", mesh)
+    context.collection.objects.link(source)
+    source.select_set(True)
+    context.view_layer.objects.active = source
+    context.view_layer.update()
+    settings = context.scene.mesh_repair_settings
+    settings.quality_mm = .02
+    for operation in ("check", "repair"):
+        assert addon._begin(context, operation, operator) == {"RUNNING_MODAL"}
+        job = addon._ACTIVE
+        assert job["process"].wait(timeout=60) == 0
+        modal = addon._MeshRepairModal()
+        modal._mesh_repair_job_id = job["id"]
+        assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
+        runtime = context.window_manager.mesh_repair_runtime
+        assert runtime.stage == "Готово" and not runtime.voxel_retry_available, runtime.message
+        report = json.loads(bpy.data.texts[runtime.report_text].as_string())
+        if operation == "check":
+            assert not job["directory"].exists() and not source.hide_get()
+            hint = report["tolerance_advice"]
+            assert hint["surface_trial"]["status"] == "verified", hint
+            assert abs(settings.quality_mm - hint["surface_mm"]) < 1e-7 and settings.quality_mm < .02
+            events = []
+            addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
+            assert "Проверен ремонт" in [kw.get("text") for op, _, kw in events if op == "label"]
+        else:
+            assert report["reused_checked_surface"] and "voxel_passes" not in report
+            assert report["source_deviation"]["max_deviation_mm"] <= settings.quality_mm
+            assert report["after"]["self_intersecting_faces"] == report["after"]["boundary_loops"] == 0
+            assert source.hide_get() and len(runtime.result_object.data.polygons) == report["after"]["triangles"]
+            print("CHECKED_REPAIR_OK", settings.quality_mm, report["after"]["triangles"])
+
+
 def main():
     root = Path(os.environ.get("MESH_REPAIR_ADDON_ROOT", Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(root))
@@ -64,10 +105,10 @@ def main():
             settings = context.scene.mesh_repair_settings
             hint = addon._current_advice(context)
             assert hint and hint["surface_mm"] == .04, hint
-            assert abs(settings.quality_mm-.02) < 1e-7
+            assert abs(settings.quality_mm-.04) < 1e-7 and hint["applied_on_check"]
             events = []
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
-            assert any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
+            assert not any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
             labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
             assert {"Грани после QEM", "Порог 90 %", "Воксели / QEM"} <= set(labels)
             initial = addon.current_metrics(hint, settings.quality_mm)
@@ -113,9 +154,10 @@ def main():
             assert bpy.ops.mesh_repair.check_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
             checked = addon._ACTIVE
             assert checked["process"].wait(timeout=60) == 0
+            settings.quality_mm = .03  # Never overwrite an edit made while Check was running.
             modal._mesh_repair_job_id = checked["id"]
             assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
-            settings.quality_mm = .03
+            assert abs(settings.quality_mm-.03) < 1e-7
         elif operation == "repair":
             report = json.loads(bpy.data.texts[runtime.report_text].as_string())
             assert report["tolerance_advice"]["origin"] == "check"
@@ -147,6 +189,7 @@ def main():
         pass
     else:
         raise AssertionError("Edited geometry must not accept the old snapshot")
+    check_crossed_tube(addon, context, operator)
     # A genuine worker failure must replace the previous successful report.
     bpy.ops.object.select_all(action="DESELECT")
     bad_mesh = bpy.data.meshes.new("degenerate")

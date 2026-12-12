@@ -22,7 +22,8 @@ from bpy_extras.io_utils import ExportHelper
 
 from .bridge import create_mesh_object, write_selected_stl
 from . import heatmap
-from .core.tolerance_curve import current_metrics, RATIO_TARGET
+from .core import checked_repair
+from .core.tolerance_curve import current_metrics, priced_advice, RATIO_TARGET
 
 
 with Path(__file__).with_name("blender_manifest.toml").open("rb") as manifest:
@@ -43,7 +44,7 @@ def _selection_key(context):
     return (scene.session_uid, scene.frame_current_final, scene.unit_settings.scale_length, tuple(objects),
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
             settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
-            settings.restore_sharp_edges, settings.production_resolution_mm)
+            settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda)
 
 
 def _current_advice(context):
@@ -286,6 +287,20 @@ def _update_summary(runtime, report, operation):
     runtime.has_result = bool(before or after)
 
 
+def _apply_checked_quality(context, job, report):
+    hint = _current_advice(context)
+    settings = context.scene.mesh_repair_settings
+    q = _advised_quality(context, hint)
+    if q is None or settings.strict_tolerance or settings.quality_mm != job["quality_mm"]:
+        return
+    settings.quality_mm = q
+    hint = priced_advice(hint, settings.quality_mm)
+    hint["applied_on_check"] = True
+    _ADVICE["report"] = report["tolerance_advice"] = hint
+    if hint.get("surface_trial", {}).get("status") == "verified":
+        _ADVICE["prepared"] = checked_repair.read_result(job["core_dir"])
+
+
 def _finish_job(context, job):
     global _ACTIVE, _CACHED_JOB_DIR, _LAST_REPAIR
     runtime = _runtime(context)
@@ -330,6 +345,8 @@ def _finish_job(context, job):
             report["blender_mm_per_unit"] = job["mm_per_unit"]
             if _ADVICE is not None and _ADVICE["job_id"] == job["id"]:
                 _ADVICE["report"] = report.get("tolerance_advice")
+                if status == "ok" and job["operation"] == "check":
+                    _apply_checked_quality(context, job, report)
             text = _store_report(job["result_name"], report)
             runtime.report_text = text.name
             _update_summary(runtime, report, job["operation"])
@@ -450,12 +467,18 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
             previous = _current_advice(context) if operation == "repair" else None
+            prepared = _ADVICE.get("prepared") if previous else None
             _ADVICE = {"key": _selection_key(context), "job_id": job["id"], "report": previous,
                        "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
                                    for uid in (obj.session_uid, obj.data.session_uid)}}
             values = _settings_dict(settings, force_no_sharp, request_voxels)
             if previous and previous.get("origin") == "check" and previous.get("curve", {}).get("complete"):
                 values["checked_advice"] = previous
+                if (prepared and not request_voxels and not force_no_sharp
+                        and previous["surface_trial"]["quality_mm"] == settings.quality_mm):
+                    job["core_dir"].mkdir()
+                    for name, data in zip(checked_repair.FILES, prepared):
+                        (job["core_dir"] / name).write_bytes(data)
             if rebuild_back:
                 values["voxelize_capped_relief"] = True
             job["settings"].write_text(json.dumps(values, indent=2), encoding="utf-8")
@@ -536,7 +559,7 @@ class MESH_REPAIR_OT_repair_selected(_MeshRepairModal, Operator):
 class MESH_REPAIR_OT_check_selected(_MeshRepairModal, Operator):
     bl_idname = "mesh_repair.check_selected"
     bl_label = "Проверить"
-    bl_description = "Диагностировать выбранные объекты без изменения геометрии"
+    bl_description = "Проверить сетку и подставить рекомендованный допуск. Геометрия останется без изменений"
 
     @classmethod
     def poll(cls, context):
@@ -551,6 +574,8 @@ def _advised_quality(context, advice):
         return None
     if _runtime(context).voxel_retry_available:
         return advice.get("tested_surface_mm") or advice.get("voxel_mm")
+    if advice.get("stop_reason") or advice.get("surface_trial", {}).get("status") in {"rejected", "unavailable"}:
+        return None
     return advice.get("surface_mm")
 
 
@@ -734,7 +759,7 @@ def _draw_advice(box, context, width):
             target = advice.get("cost_target_mm")
             if target is not None:
                 if advice.get("voxel_mm") != target:
-                    _metric(box, "Для ≤ 100×", mm(target))
+                    _metric(box, "Воксели ≤ 100×", mm(target))
                 if advice.get("cost_target_exceeds_detail"):
                     note("Шаг превышает предел для сохранения деталей")
                 elif advice.get("voxel_detail_limit_mm") is None:
@@ -743,6 +768,11 @@ def _draw_advice(box, context, width):
                 note("В диапазоне до 0,5 мм выше 100×")
 
     q = _advised_quality(context, advice)
+    trial = advice.get("surface_trial", {}).get("status")
+    if not runtime.voxel_retry_available and q is None and advice.get("status") == "recommended":
+        _metric(box, "По деталям", mm(advice["surface_mm"]))
+        note("Пробный ремонт не прошёл проверку" if trial == "rejected" else "Проверка допуска не завершена")
+        return
     if advice.get("status") == "estimate_only":
         if not runtime.voxel_retry_available and advice["surface_mm"] is not None:
             _metric(box, "По кривой QEM", mm(advice["surface_mm"]))
@@ -769,14 +799,17 @@ def _draw_advice(box, context, width):
                        else "Толщина для вокселей не подтверждена")
         note(message)
         return
-    label = "Для вокселей" if runtime.voxel_retry_available else "Рекомендуется"
-    if runtime.voxel_retry_available and q == advice.get("cost_target_mm"):
-        label = "Для ≤ 100×"
+    label = "Рекомендуется"
+    if runtime.voxel_retry_available:
+        label = "Воксели ≤ 100×" if q == advice.get("cost_target_mm") else "Для вокселей"
+    elif trial == "verified":
+        label = "Проверен ремонт"
     _metric(box, label, mm(q))
-    if advice.get("confidence") == "limited":
+    if advice.get("confidence") == "limited" and (trial != "verified" or runtime.voxel_retry_available):
         box.label(text="Оценка ограничена")
     if abs(settings.quality_mm - q) > .00001:
-        box.operator("mesh_repair.apply_tolerance", text="Применить допуск")
+        title = "Задать шаг вокселей" if runtime.voxel_retry_available else "Применить допуск"
+        box.operator("mesh_repair.apply_tolerance", text=title)
 
 
 class MESHREPAIR_PT_panel(Panel):

@@ -64,6 +64,10 @@ class Settings:
             raise ValueError('Некорректный предел времени уточнения winding.')
 
 
+class SurfaceUnavailable(RuntimeError):
+    """The optional Check trial exhausted surface routes. Never start voxels in Check."""
+
+
 class RepairRetryRequired(RuntimeError):
     def __init__(self, report, message):
         self.report = report
@@ -1759,7 +1763,8 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
 
 
 def run(source, destination=None, settings=Settings(), emit=lambda message: None,
-        progress=lambda event: None, work_dir=None, *, array_output=None, checkpoint=None, checked_advice=None):
+        progress=lambda event: None, work_dir=None, *, array_output=None, checkpoint=None, checked_advice=None,
+        surface_only=False):
     from .storage import create_job, remove_job
     settings.validate()
     source = Path(source).resolve()
@@ -1786,7 +1791,7 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
     started = time.monotonic()
     try:
         report = _run(source, settings, emit, progress, folder, report, array_output=array_output,
-                      checkpoint=checkpoint, checked_advice=checked_advice)
+                      checkpoint=checkpoint, checked_advice=checked_advice, surface_only=surface_only)
         if target:
             _publish_cli(report, target)
         return clean_json(report)
@@ -1924,14 +1929,14 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
 
 
 def _run(source, settings, emit, progress, folder, report=None, *, array_output=None, checkpoint=None,
-         checked_advice=None):
+         checked_advice=None, surface_only=False):
     from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
     from .orientation import prepare_orientation, finite_vertices, is_flat_input
     from .inspection import describe_mesh
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.1',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2171,7 +2176,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         elif repaired is None:
             from .surface_union import repair_assembly
             repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, reference)
-            if repaired is not None and report['surface_union'].get('adaptive_conditioning'):
+            if repaired is not None and 'source_deviation' in report['surface_union']:
                 guarded = (repaired, after, report['surface_union']['source_deviation'])
             if dense_input and repaired is not None:
                 report['dense_routing'].update(needs_voxels=False, surface_route=report['algorithm'])
@@ -2181,6 +2186,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 if repaired is not None:
                     report['algorithm'] = 'local_cut_and_fill'
     if repaired is None:
+        if surface_only:
+            raise SurfaceUnavailable(_surface_rejection(report))
         center = mesh.computeBoundingBox().center()
         centered = mm.Mesh(mesh)
         centered.transform(mm.AffineXf3f.translation(-center))

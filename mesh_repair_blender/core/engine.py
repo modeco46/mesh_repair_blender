@@ -41,8 +41,11 @@ class Settings:
     # A one-run request from the costly-fallback button, also available to CLI callers.
     request_voxel_fallback: bool = False
     voxelize_capped_relief: bool = False   # Rebuild the verified back on the freshly exported selection for this retry.
+    production_resolution_mm: float = .01   # Used only for Check and the voxel cost estimate.
 
     def validate(self):
+        if not math.isfinite(self.production_resolution_mm) or self.production_resolution_mm < 0:
+            raise ValueError('Разрешение производства должно быть конечным и неотрицательным.')
         if not math.isfinite(self.quality_mm) or not .001 <= self.quality_mm <= .5:
             raise ValueError("Качество должно быть от 0,001 до 0,5 мм.")
         if not math.isfinite(self.coplanar_angle_deg) or not 0 <= self.coplanar_angle_deg <= 45:
@@ -1538,7 +1541,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
     for iteration in range(0 if dense else 6):
         # Preserve the first two historical probes for stable cases. If both
         # fail, approach zero instead of hitting the old hard floor of 0.15.
-        factor = .475 if iteration == 0 else .3125 if iteration == 1 and best is None else (low+high)/2
+        factor = rd.SURFACE_SEED_SCALE if iteration == 0 else .3125 if iteration == 1 and best is None else (low+high)/2
         # Similar to disabling OptimalPlacement in MeshLab. Reuse one probe
         # from the existing budget only after three failed free placements.
         # Retain the original repaired mesh as the distance reference.
@@ -1715,7 +1718,7 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
 
 
 def run(source, destination=None, settings=Settings(), emit=lambda message: None,
-        progress=lambda event: None, work_dir=None, *, array_output=None, checkpoint=None):
+        progress=lambda event: None, work_dir=None, *, array_output=None, checkpoint=None, checked_advice=None):
     from .storage import create_job, remove_job
     settings.validate()
     source = Path(source).resolve()
@@ -1741,7 +1744,8 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
     report = {}
     started = time.monotonic()
     try:
-        report = _run(source, settings, emit, progress, folder, report, array_output=array_output, checkpoint=checkpoint)
+        report = _run(source, settings, emit, progress, folder, report, array_output=array_output,
+                      checkpoint=checkpoint, checked_advice=checked_advice)
         if target:
             _publish_cli(report, target)
         return clean_json(report)
@@ -1862,14 +1866,15 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
     return exported, final_info
 
 
-def _run(source, settings, emit, progress, folder, report=None, *, array_output=None, checkpoint=None):
+def _run(source, settings, emit, progress, folder, report=None, *, array_output=None, checkpoint=None,
+         checked_advice=None):
     from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
     from .orientation import prepare_orientation, finite_vertices, is_flat_input
     from .inspection import describe_mesh
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.8.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.8.1',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1927,6 +1932,14 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     else:
         before, report['source_shells'] = describe_mesh(reference, mm, tracker.callback(12, 15, 'Диагностика исходника'))
     report['before'] = before
+    # Blender passes completed measurements for the same evaluated selection.
+    # Keep them strictly informational, including when the user changed q.
+    if checked_advice:
+        from .tolerance_curve import priced_advice
+        curve = checked_advice['curve']
+        if (curve['source_faces'] == before['triangles'] and curve['dimensions_mm'] == before['dimensions_mm']
+                and math.isclose(curve['source_area_mm2'], before['area_mm2'], rel_tol=1e-6)):
+            report['tolerance_advice'] = priced_advice(checked_advice, settings.quality_mm)
     before['disoriented_edges'] = orientation['disoriented_edges']
     before['skipped_faces'], before['non_finite_vertices'] = skipped.value, 0
     info = topology_info(mesh, mm)
@@ -2099,7 +2112,23 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         center = mesh.computeBoundingBox().center()
         centered = mm.Mesh(mesh)
         centered.transform(mm.AffineXf3f.translation(-center))
-        repaired = sparse_repair(centered, mm, settings, tracker, report, emit, translation=center)
+        try:
+            repaired = sparse_repair(centered, mm, settings, tracker, report, emit, translation=center)
+        except VoxelFallbackRequired:
+            from .advice import preflight_advice
+            from .tolerance_curve import priced_advice
+            budget = report['voxel_preflight']
+            try:
+                hint = report.get('tolerance_advice') or preflight_advice(reference, mm, report['before'], settings)
+                report['tolerance_advice'] = priced_advice(
+                    hint, settings.quality_mm, preflight=budget, grid=report['voxel_estimate']['grid'])
+            except Exception as exc:
+                # Original face count still gives a lower bound N(q) <= N_source.
+                report['tolerance_advice'] = {
+                    'origin': 'voxel_preflight', 'status': 'unavailable', 'reason': 'measurement',
+                    'voxel_ratio_lower_bound': budget['estimated_surface_faces']/report['before']['triangles'],
+                    'diagnostic': str(exc)}
+            raise
         del centered
         after = report['reconstruction_validation']
         reason = ('Крупная повреждённая сетка после ориентации и заполнения дыр передана напрямую воксельному ремонту.'

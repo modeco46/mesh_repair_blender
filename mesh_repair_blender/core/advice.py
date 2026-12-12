@@ -6,15 +6,24 @@ import time
 
 import numpy as np
 
-from .reduction import measured_distance, propose_reduction, verify_surface_bound, vertex_displacement_bound
+from .reduction import (
+    SURFACE_SEED_SCALE,
+    measured_distance,
+    propose_reduction,
+    verify_surface_bound,
+    vertex_displacement_bound,
+)
+from .tolerance_curve import MAX_QUALITY, MIN_QUALITY, maximum_step, measure, minimum_step, priced_advice
 
 
-BUDGET_SECONDS = 5.0
+BUDGET_SECONDS = 12.0
 STEPS = (
     np.array([1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 150, 200, 250, 300, 400, 500])
     / 1000.0
 )
 REASONS = {
+    "curve_knee": "Кривая упрощения исходника",
+    "physical_floor": "Разрешение производства и точность координат",
     "size": "Размер детали",
     "relief": "Глубина рельефа",
     "curve": "Кривизна поверхности",
@@ -73,11 +82,13 @@ def _pick(ids, weights, count):
     return np.unique(ids[np.searchsorted(cumulative, targets)])
 
 
-def _survey(mesh, mm, mn, labels, collisions, info, timer):
+def _survey(mesh, mm, mn, labels, collisions, info, verts, faces, timer):
     """Stratify by body, area, normal changes and physical location of creases."""
     n = info["triangles"]
-    verts, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
     timer.update()
+    if collisions.any():
+        collisions = mm.FaceBitSet(collisions)
+        mm.expand(mesh.topology, collisions, 1)
     valid = ~_mask(collisions, n, mn)
     area = np.empty(n, np.float32)
     for offset in range(0, n, 32768):
@@ -106,7 +117,12 @@ def _survey(mesh, mm, mn, labels, collisions, info, timer):
         scale = math.sqrt(float(area[group].sum(dtype=float)))
         ids = group[valid[group]]
         if not len(ids) or scale == 0:
-            return None
+            continue
+        # A detached pair of open triangles commonly comes from a torn or
+        # reversed fan. It contributes to the global curve, but cannot define a wall.
+        if len(group) <= 2 and len(group) != n:
+            valid[group] = False
+            continue
         # Seed every body, even when its contribution to global area is tiny.
         general = _pick(ids, area, min(48, 8 + 160 // body_count))
         features = []
@@ -124,24 +140,35 @@ def _survey(mesh, mm, mn, labels, collisions, info, timer):
             isolated = sample[first[np.argsort(frequency, kind="stable")[:12]]]
             features.extend(np.r_[isolated, reps[np.linspace(0, len(reps) - 1, min(18, len(reps)), dtype=int)]])
         features = list(dict.fromkeys(map(int, features)))
-        surveys.append({"body": body, "scale": scale, "area_ids": general, "feature_ids": features})
-    return verts, faces, valid, surveys
+        surveys.append(
+            {
+                "body": body,
+                "scale": scale,
+                "area_ids": general,
+                "feature_ids": features,
+                "ray_ids": _pick(ids, area, max(8, min(660, 660 // body_count))),
+                "count": len(group),
+            }
+        )
+    return valid, surveys
 
 
 def _opposing_sides(mesh, mm, mn, verts, faces, valid, labels, surveys, precision, timer):
     """Three separated rays on a face must reach a consistent, opposing sheet."""
     hits = []
+    ray_origins = 0
     part = mm.MeshPart(mesh)
     for s in surveys:
-        ids = np.unique(np.r_[s["area_ids"], np.asarray(s["feature_ids"], dtype=int)])
+        ids = np.unique(np.r_[s["ray_ids"], np.asarray(s["feature_ids"], dtype=int)])
         tri = verts[faces[ids]].astype(float)
         c = tri.mean(axis=1)
         points = (0.52 * tri + 0.48 * c[:, None]).reshape(-1, 3)
         cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
         normals = cross / np.linalg.norm(cross, axis=1)[:, None]
+        ray_origins += len(points)
+        orig = mn.fromNumpyArray(np.ascontiguousarray(points, dtype=np.float32))
         for sign, kind in ((-1, "wall"), (1, "gap")):
             timer.update()
-            orig = mn.fromNumpyArray(np.ascontiguousarray(points, dtype=np.float32))
             dirs = mn.fromNumpyArray(np.ascontiguousarray(np.repeat(sign * normals, 3, axis=0), dtype=np.float32))
             result = mm.MultiRayMeshIntersectResult()
             distances, targets = mm.std_vector_float(), mm.std_vector_Id_FaceTag()
@@ -171,6 +198,7 @@ def _opposing_sides(mesh, mm, mn, verts, faces, valid, labels, surveys, precisio
                 span = np.max(np.linalg.norm(points[3 * i : 3 * i + 3] - c[i], axis=1))
                 nearby = np.linalg.norm(c[candidates] - c[i], axis=1)
                 support = (nearby > 0.22 * width) & (nearby < 8 * width) & (np.abs(medians - width) <= 0.15 * width)
+                support &= np.abs(normals[candidates] @ normals[i]) > 0.94
                 if span < 0.22 * width and not support.any():
                     continue
                 ray = int(np.argsort(dist[i])[1])
@@ -183,12 +211,12 @@ def _opposing_sides(mesh, mm, mn, verts, faces, valid, labels, surveys, precisio
                         "face": int(ids[i]),
                         "body": s["body"],
                         "center_mm": c[i].tolist(),
-                        "surface_limit_mm": width / 3.0,
+                        "surface_limit_mm": width / 6.0,
                         "witness": (np.array([start, start + direction * width]), direction, width),
                     }
                 )
                 break
-    return hits
+    return hits, ray_origins
 
 
 def _round_rims(mesh, mm, valid, labels, precision, timer):
@@ -438,7 +466,15 @@ def _shape_signature(mesh, mm):
 
 
 def _trial(patches, mm, settings, q, timer, precision):
-    record = {"quality_mm": q, "patches": 0, "peak_distance_mm": 0.0, "max_profile_change": 0.0, "passed": False}
+    record = {
+        "quality_mm": q,
+        "patches": 0,
+        "skipped_patches": 0,
+        "peak_distance_mm": 0.0,
+        "max_profile_change": 0.0,
+        "max_profile_shift_mm": 0.0,
+        "passed": False,
+    }
     for patch, signature, crossings, witnesses in patches:
         timer.update()
         candidate, _ = propose_reduction(
@@ -446,26 +482,28 @@ def _trial(patches, mm, settings, q, timer, precision):
             mm,
             replace(settings, quality_mm=q),
             timer,
-            error_scale=0.475,
+            error_scale=SURFACE_SEED_SCALE,
             preserve_planar_corners=True,
             single_pass=True,
         )
         if _shape_signature(candidate, mm) != signature:
-            return record
+            record["skipped_patches"] += 1
+            continue
         # A patch that already intersects another part of the model can still
         # support a geometric sample. Never accept newly intersecting clean patches.
         if mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)).count() > crossings:
-            return record
+            record["skipped_patches"] += 1
+            continue
         peak = measured_distance(patch, candidate, mm)
         record["peak_distance_mm"] = max(record["peak_distance_mm"], peak)
         if not math.isfinite(peak) or peak > q:
-            return record
+            return dict(record, reason="surface_distance")
         if settings.strict_tolerance and not vertex_displacement_bound(patch, candidate, q)["verified"]:
             proof = verify_surface_bound(
                 patch, candidate, q, progress=timer.update, max_checks=120000, acceleration={"cuda_disabled": True}
             )
             if not proof["verified"]:
-                return record
+                return dict(record, reason="strict_proof")
         for points, axis, height, inside in witnesses:
             # Vertices outside this cropped trial retain their exact original position.
             delta = np.zeros_like(points)
@@ -478,10 +516,17 @@ def _trial(patches, mm, settings, q, timer, precision):
                 fraction = 0.10
             loss = abs(np.dot(shift, axis))
             record["max_profile_change"] = max(record["max_profile_change"], float(loss / height))
-            if loss > fraction * height + precision:
-                return record
+            record["max_profile_shift_mm"] = max(record["max_profile_shift_mm"], float(loss))
+            # A curvature witness measures the sagitta of a short arc. A tiny
+            # sagitta can change by 10% while moving by a fraction of a micron.
+            # Keep the full relative test for actual walls, bores and gaps.
+            reference = max(height, settings.production_resolution_mm) if len(points) == 3 else height
+            if loss > fraction * reference + precision:
+                return dict(record, reason="feature_loss")
         record["patches"] += 1
-    record["passed"] = True
+    record["passed"] = record["patches"] > 0
+    if not record["passed"]:
+        record["reason"] = "patch_topology"
     return record
 
 
@@ -500,7 +545,7 @@ def _trial_patches(mesh, mm, surveys, constraints, info, timer, precision):
             timer.update()
             patch = _local_patch(mesh, mm, face, small)
             if patch is None:
-                return []
+                continue
             witnesses = []
             for c in constraints if small else features:
                 if "witness" in c:
@@ -529,111 +574,237 @@ def _trial_patches(mesh, mm, surveys, constraints, info, timer, precision):
     return patches
 
 
-def recommend(mesh, mm, settings, info, geometry, deadline, on_valid=None):
-    from meshlib import mrmeshnumpy as mn
-    from .orientation import is_flat_input
+def _planar_directions(verts, faces):
+    # A faceted solid or extruded inscription can shed almost all its internal
+    # triangulation at zero error. Its q50 depends on how those planes were split.
+    tri = verts[faces[np.linspace(0, len(faces) - 1, min(2048, len(faces)), dtype=int)]].astype(float)
+    normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    normals = normals[lengths > 0] / lengths[lengths > 0, None]
+    return len(np.unique(np.rint(normals * 10000), axis=0)) <= 12
 
-    timer = _TrialProgress(deadline)
-    if not info["components"] or not info["topology_valid"]:
-        return fallback("coverage")
-    found = _survey(mesh, mm, mn, geometry.get("groups"), geometry["collisions"], info, timer)
-    if found is None:
-        return fallback("coverage")
-    verts, faces, valid, surveys = found
-    if info["boundary_loops"] and is_flat_input(verts, faces):
-        return fallback("flat")
-    # STL and MeshLib coordinates are float32. A numerical contact at the
-    # precision of these world coordinates cannot establish a physical gap.
-    precision = max(2e-6, 4 * float(np.spacing(np.float32(np.max(np.abs(verts))))))
-    constraints = _opposing_sides(mesh, mm, mn, verts, faces, valid, geometry.get("groups"), surveys, precision, timer)
+
+def _detail_evidence(mesh, mm, mn, info, geometry, settings, verts, faces, timer, numeric_floor):
+    valid, surveys = _survey(mesh, mm, mn, geometry.get("groups"), geometry["collisions"], info, verts, faces, timer)
+    precision = max(2e-6, numeric_floor / 2)
+    constraints, ray_origins = _opposing_sides(
+        mesh, mm, mn, verts, faces, valid, geometry.get("groups"), surveys, precision, timer
+    )
     if info["boundary_loops"]:
         constraints.extend(_round_rims(mesh, mm, valid, geometry.get("groups"), precision, timer))
-    assembly_limit = 0.01 * max(s["scale"] for s in surveys)
-    sections = 0
+    sections, unresolved = 0, 0
     for s in surveys:
         per_kind = {}
         seeds = list(
             dict.fromkeys(s["feature_ids"] + list(map(int, s["area_ids"][:: max(1, len(s["area_ids"]) // 4)])))
         )
-        count = min(len(seeds), max(1, 24 // len(surveys)))
-        for i in np.linspace(0, len(seeds) - 1, count, dtype=int):
+        for i in np.linspace(0, len(seeds) - 1, min(len(seeds), max(1, 24 // len(surveys))), dtype=int):
             timer.update()
             sections += 1
-            for feature in _profiles(mesh, mm, verts, faces, seeds[i], s["scale"], precision):
+            try:
+                profiles = _profiles(mesh, mm, verts, faces, seeds[i], s["scale"], precision)
+            except (RuntimeError, ValueError, FloatingPointError):
+                # MeshLib can reject a section through a torn or non-manifold fan.
+                continue
+            for feature in profiles:
                 fid = feature["face"]
                 labels = geometry.get("groups")
                 if not valid[fid] or (labels is not None and labels[fid] != s["body"]):
+                    continue
+                # A sub-resolution change in section height on a rough surface
+                # is insufficient evidence for a whole-model tolerance ceiling.
+                if feature["size_mm"] < max(settings.production_resolution_mm, numeric_floor):
+                    unresolved += 1
                     continue
                 key = feature["kind"]
                 if key not in per_kind or feature["surface_limit_mm"] < per_kind[key]["surface_limit_mm"]:
                     per_kind[key] = dict(feature, body=s["body"])
         constraints.extend(per_kind.values())
-        constraints.append(
-            {
-                "body": s["body"],
-                "kind": "size",
-                "size_mm": s["scale"],
-                "surface_limit_mm": min(assembly_limit, s["scale"] * 0.10),
-                "face": int(s["area_ids"][0]),
-            }
-        )
-    limiting = min(constraints, key=lambda c: c["surface_limit_mm"])
-    ceiling = _step(min(0.5, limiting["surface_limit_mm"]))
-    public_limit = {k: v for k, v in limiting.items() if k != "witness"}
-    if ceiling is None or precision > ceiling * 0.25:
-        return dict(fallback("below_minimum" if ceiling is None else "precision"), limiting=public_limit)
-    patches = _trial_patches(mesh, mm, surveys, constraints, info, timer, precision)
-    if not patches:
-        return fallback("coverage")
-    widths = [c["size_mm"] for c in constraints if c["kind"] in ("wall", "gap", "rim")]
-    widths.extend(c["width_at_half_height_mm"] for c in constraints if c["kind"] == "relief")
+    return surveys, constraints, precision, sections, unresolved, ray_origins
 
-    def recommendation(accepted, tries, partial):
-        voxel = _step(min(accepted, min(widths) / 6)) if widths else None
-        rejected_larger = any(t["quality_mm"] > accepted and not t["passed"] for t in tries)
-        reason = "trial" if rejected_larger else limiting["kind"]
-        return {
-            "status": "recommended",
-            "scope": "sampled",
-            "confidence": "limited"
-            if partial or info["self_intersecting_faces"] or info["disoriented_edges"]
-            else "sampled",
-            "surface_mm": accepted,
-            "voxel_mm": voxel,
-            "voxel_below_minimum": bool(widths and voxel is None),
-            "reason": reason,
-            "label": REASONS[reason],
-            "limiting": public_limit,
-            "body_count": len(surveys),
-            "sections": sections,
-            "patches": len(patches),
-            "trials": tries,
-            "budget_seconds": BUDGET_SECONDS,
-        }
 
-    choices = STEPS[STEPS <= ceiling].tolist()
-    # Start one step below the geometric ceiling. Only fully tested values survive a timeout.
-    order = ([choices[-2], choices[-1]] if len(choices) > 1 else choices) + list(reversed(choices[:-2]))
-    tries, accepted, stopped = [], None, None
-    try:
-        for q in order:
-            item = _trial(patches, mm, settings, q, timer, precision)
-            tries.append(item)
-            if item["passed"]:
-                accepted = max(q, accepted or 0.0)
-                if on_valid is not None and q != ceiling:
-                    on_valid(recommendation(accepted, tries, True))
-            if accepted and (q == ceiling or len(tries) >= 2):
-                break
-    except _BudgetExpired:
-        stopped = "time_budget"
-    except RuntimeError:
-        if accepted is None and time.monotonic() < deadline:
-            raise
-        stopped = "time_budget" if time.monotonic() >= deadline else "measurement"
-    if accepted is None:
-        return dict(fallback(stopped or "trial"), trials=tries, limiting=public_limit)
-    result = recommendation(accepted, tries, bool(stopped))
-    if stopped:
-        result["stop_reason"] = stopped
+def _source_estimate(curve, settings, numeric_floor, faceted=False):
+    physical = max(numeric_floor, settings.production_resolution_mm / 5)
+    floor = minimum_step(physical)
+    q50 = curve["q50"]
+    if not faceted and q50["bound"] in ("measured", "interpolated"):
+        target, why = q50["mm"] / 2, "curve_knee"
+    elif not faceted and q50["bound"] == "below":
+        target, why = floor, "physical_floor"
+    else:
+        target = _step(min(MAX_QUALITY, 0.01 * math.sqrt(curve["source_area_mm2"]))) or MIN_QUALITY
+        why = "size"
+    if target <= floor:
+        target, why = floor, "physical_floor"
+    value = min(MAX_QUALITY, max(floor, math.floor(target * 1000 + 0.5) / 1000))
+    result = {
+        "curve": curve,
+        "physical_floor_mm": physical,
+        "numeric_floor_mm": numeric_floor,
+        "production_resolution_mm": settings.production_resolution_mm,
+        "budget_seconds": BUDGET_SECONDS,
+        "trials": [],
+        "confidence": "limited",
+        "local_check": "not_measured",
+        "status": "estimate_only",
+        "surface_mm": value,
+        "voxel_mm": None,
+        "reason": why,
+        "label": REASONS[why],
+    }
+    if floor > MAX_QUALITY:
+        result.update(status="unavailable", surface_mm=None, reason="precision")
+    if not curve["points"] or (not curve["complete"] and q50["bound"] == "above"):
+        result.update(status="unavailable", surface_mm=None, reason="time_budget")
+    return result, floor
+
+
+def preflight_advice(mesh, mm, info, settings):
+    """Price the original surface for a direct, paused repair. No second inspection."""
+    started = time.monotonic()
+    curve = measure(mesh, mm, info, _TrialProgress(started + 3.0), whole_mesh_limit=35000)
+    box = mesh.computeBoundingBox()
+    coords = np.asarray([list(box.min), list(box.max)], dtype=np.float32)
+    result, _ = _source_estimate(curve, settings, 8 * float(np.spacing(np.abs(coords).max())))
+    result.update(origin="voxel_preflight", budget_seconds=3.0, elapsed_seconds=round(time.monotonic() - started, 3))
     return result
+
+
+def recommend(mesh, mm, settings, info, geometry, deadline, on_valid=None):
+    from meshlib import mrmeshnumpy as mn
+    from .orientation import is_flat_input
+
+    timer = _TrialProgress(deadline)
+    if not info["components"] or not info["triangles"]:
+        return fallback("coverage")
+    verts, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
+    if info["boundary_loops"] and is_flat_input(verts, faces):
+        return fallback("flat")
+    numeric_floor = 8 * float(np.spacing(np.float32(np.max(np.abs(verts)))))
+    curve = measure(mesh, mm, info, timer)
+    base, floor = _source_estimate(curve, settings, numeric_floor, _planar_directions(verts, faces))
+    base["origin"] = "check"
+    if base["status"] == "unavailable":
+        return priced_advice(base, settings.quality_mm)
+    if on_valid:
+        on_valid(priced_advice(base, settings.quality_mm))
+    # Persist the independent source measurements before any optional local
+    # geometry operation. A bad crop or timeout can no longer erase them.
+    surveys, constraints, precision, sections, unresolved, ray_origins = _detail_evidence(
+        mesh, mm, mn, info, geometry, settings, verts, faces, timer, numeric_floor
+    )
+    base.update(
+        ray_origins=ray_origins,
+        sections=sections,
+        body_count=info["components"],
+        sampled_bodies=len(surveys),
+        sub_resolution_profiles=unresolved,
+    )
+    walls = [c for c in constraints if c["kind"] in ("wall", "gap", "rim")]
+    hard = min(walls, key=lambda c: c["surface_limit_mm"], default=None)
+    # Never offer a step that bridges a confirmed wall, even when the
+    # production floor and the measured wall are mutually incompatible.
+    if hard and maximum_step(hard["surface_limit_mm"]) < floor:
+        base["limiting"] = {k: v for k, v in hard.items() if k != "witness"}
+        base.update(
+            detail_limit_mm=hard["surface_limit_mm"],
+            voxel_detail_limit_mm=hard["surface_limit_mm"],
+            status="unavailable",
+            reason="wall_floor_conflict",
+            surface_mm=None,
+        )
+        return priced_advice(base, settings.quality_mm)
+
+    # Retention is only a scale estimate. Independently measured, printable
+    # profiles and opposing walls can require a smaller step than q50/2.
+    usable = [c for c in constraints if c["surface_limit_mm"] * (1 + 2e-6) >= floor]
+    limiting = min(usable, key=lambda c: c["surface_limit_mm"], default=None)
+    ceiling = min(MAX_QUALITY, limiting["surface_limit_mm"]) if limiting else MAX_QUALITY
+    scale = math.sqrt(info["area_mm2"])
+    target, reason = base["surface_mm"], base["reason"]
+    # Curvature and relief caps are geometric predictors. Allow a measured
+    # QEM proposal above such a cap only after its limiting witness is tested.
+    proposed = target
+    if target >= ceiling and limiting:
+        target, reason = ceiling, limiting["kind"]
+    largest = maximum_step(ceiling)
+    q = max(floor, min(largest, math.floor(target * 1000 + 0.5) / 1000))
+    widths = [c["size_mm"] for c in usable if c["kind"] in ("wall", "gap", "rim")]
+    widths.extend(c["width_at_half_height_mm"] for c in usable if c["kind"] == "relief")
+    voxel_limit = min(ceiling, min(widths) / 6) if widths else None
+    # Keep ordinary fractional detail on a sparsely tessellated simple body
+    # when pricing coarser voxel steps.
+    if voxel_limit is not None:
+        voxel_limit = min(voxel_limit, 0.1 * scale)
+    base.update(detail_limit_mm=ceiling if limiting else None, voxel_detail_limit_mm=voxel_limit)
+    if limiting:
+        base["limiting"] = {k: v for k, v in limiting.items() if k != "witness"}
+
+    def recommendation(value, why, confidence):
+        result = dict(
+            base, status="recommended", surface_mm=value, reason=why, label=REASONS[why], confidence=confidence
+        )
+        return priced_advice(result, settings.quality_mm)
+
+    estimated = recommendation(q, reason, "limited")
+    if settings.strict_tolerance or not surveys:
+        estimated.update(status="estimate_only", voxel_mm=None)
+    if on_valid:
+        on_valid(estimated)
+    patches = _trial_patches(mesh, mm, surveys, usable, info, timer, precision)
+    base["patches"] = len(patches)
+    if not patches:
+        return dict(estimated, patches=0)
+    # The curve describes the source even if a trial on a damaged crop cannot
+    # preserve its boundary. Such a crop does not veto a whole-model estimate.
+    upper = min(proposed, maximum_step(hard["surface_limit_mm"])) if hard else proposed
+    if limiting and base["reason"] == "curve_knee" and upper > q:
+        # Test above a soft profile cap only when its entire profile belongs
+        # to one of the trial patches. The wall and bore limits still apply.
+        witness = limiting["witness"][0]
+        covered = any(
+            points is witness and inside.all() for _, _, _, checks in patches for points, _, _, inside in checks
+        )
+        if not covered:
+            upper = q
+    else:
+        upper = q
+    candidates = sorted(
+        {upper, q, max(floor, round(0.75 * upper, 3)), max(floor, round(0.5 * upper, 3)), floor}, reverse=True
+    )
+    for probe in candidates:
+        item = _trial(patches, mm, settings, probe, timer, precision)
+        base["trials"].append(item)
+        if item["passed"]:
+            limited = (
+                item["skipped_patches"]
+                or info["self_intersecting_faces"]
+                or info["disoriented_edges"]
+                or len(surveys) != info["components"]
+                or not curve["complete"]
+            )
+            if probe > q and item["skipped_patches"]:
+                continue
+            chosen = base["reason"] if probe == upper and probe > q else reason if probe == q else "trial"
+            result = recommendation(probe, chosen, "limited" if limited else "sampled")
+            result["local_check"] = "measured"
+            return result
+        if item["reason"] == "patch_topology":
+            break
+        # A measured failure revokes the provisional value even if the
+        # next trial times out. Never expose it via the Apply button.
+        estimated = dict(
+            base,
+            status="estimate_only",
+            surface_mm=floor,
+            reason="trial",
+            label=REASONS["trial"],
+            local_check="unconfirmed",
+        )
+        if probe <= floor:
+            estimated.update(status="unavailable", reason="measured_detail_conflict", surface_mm=None)
+        estimated = priced_advice(estimated, settings.quality_mm)
+        if on_valid:
+            on_valid(estimated)
+    estimated.update(local_check="unconfirmed", patches=len(patches), trials=base["trials"])
+    return estimated

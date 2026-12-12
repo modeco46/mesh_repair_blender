@@ -141,6 +141,7 @@ def main(argv=None, *, diagnostics_only=False) -> int:
         from core.engine import Settings, clean_json, run
 
         values = json.loads(args.settings.read_text(encoding="utf-8"))
+        checked_advice = values.pop("checked_advice", None)
         settings = Settings(**values)
         if args.operation == "heatmap":
             from heatmap_compute import measure
@@ -165,7 +166,8 @@ def main(argv=None, *, diagnostics_only=False) -> int:
                 raise ValueError("Result array paths are required for repair.")
             report = run(args.source, settings=settings, emit=lambda text: channel.send("log", text),
                          progress=lambda event: channel.send("progress", event), work_dir=args.job_dir,
-                         array_output=(args.vertices, args.faces), checkpoint=lambda data: channel.send("diagnostic", data))
+                         checked_advice=checked_advice, array_output=(args.vertices, args.faces),
+                         checkpoint=lambda data: channel.send("diagnostic", data))
         report = clean_json(report)
         report_path = args.job_dir.parent / "report.json"
         _atomic_json(report_path, report)

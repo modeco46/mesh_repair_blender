@@ -12,6 +12,9 @@ import numpy as np
 from .compute import Projector, component_ids, cpu_count
 
 
+SURFACE_SEED_SCALE = .475
+
+
 def deviation_hotspots(reference, candidate, mm, tolerance, acceleration=None):
     """Locate isolated deviations in both directions without copying a dense mesh."""
     from .local_tolerance import projected_excesses

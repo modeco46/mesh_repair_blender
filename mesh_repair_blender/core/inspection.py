@@ -99,6 +99,7 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     source, mesh, mm, loader = load(source, tracker)
     if settings is None:
         settings = Settings(collapse_coplanar=True, simplify_curved=True)
+    settings.validate()
     geometry = {}
     info, shells = describe_mesh(mesh, mm, tracker.callback(30, 65, 'Диагностика исходника'), geometry=geometry)
     # Probe a working copy: Check does not replace the original mesh or file.
@@ -137,10 +138,10 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
         report['tolerance_advice'] = advice.recommend(
             mesh, mm, settings, info, geometry, began + advice.BUDGET_SECONDS - .30, keep_tested)
     except advice._BudgetExpired:
-        pass
+        report['tolerance_advice']['stop_reason'] = 'time_budget'
     except Exception as exc:
         hint = report['tolerance_advice']
-        if hint['status'] == 'recommended':
+        if hint['status'] in ('recommended', 'estimate_only'):
             hint.update(confidence='limited', stop_reason='measurement', diagnostic=str(exc))
         else:
             report['tolerance_advice'] = dict(advice.fallback('measurement'), diagnostic=str(exc))

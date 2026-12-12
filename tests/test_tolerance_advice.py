@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
-from mesh_repair_blender.core import advice
+from mesh_repair_blender.core import advice, tolerance_curve as tc
 from mesh_repair_blender.core.engine import Settings
-from mesh_repair_blender.core.inspection import inspect_mesh
+from mesh_repair_blender.core.inspection import basic_info, inspect_mesh
 from mesh_repair_blender.worker import _supervise_check
 
 
@@ -55,9 +55,9 @@ def test_thin_wall_and_gap_on_two_separate_bodies(tmp_path):
     wall = inspect(tmp_path, plate)
     plate.addMesh(mm.makeCube(mm.Vector3f(4, 4, 0.09), mm.Vector3f(0, 0, 0.114)))
     gap = inspect(tmp_path, plate)
-    assert (wall["reason"], wall["surface_mm"], wall["voxel_mm"]) == ("wall", 0.03, 0.015)
+    assert (wall["reason"], wall["surface_mm"], wall["voxel_mm"]) == ("wall", 0.015, 0.015)
     assert gap["body_count"] == 2 and gap["reason"] == "gap"
-    assert gap["surface_mm"] == 0.008 and gap["voxel_mm"] == 0.004
+    assert gap["surface_mm"] == gap["voxel_mm"] == 0.004
 
 
 def test_sharp_cube_is_not_a_micro_fillet_and_hint_is_independent_of_current_setting(tmp_path):
@@ -69,7 +69,9 @@ def test_sharp_cube_is_not_a_micro_fillet_and_hint_is_independent_of_current_set
 def test_unresolvable_thickness_has_no_actionable_hint(tmp_path):
     mesh = mm.makeCube(mm.Vector3f(4, 4, 0.002), mm.Vector3f())
     hint = inspect(tmp_path, mesh)
-    assert hint["reason"] == "below_minimum" and hint["surface_mm"] is None
+    assert hint["reason"] == "wall_floor_conflict" and hint["surface_mm"] is None
+    assert hint["voxel_mm"] is None and hint["detail_limit_mm"] == pytest.approx(0.002 / 6)
+    assert hint["current"]["voxel_ratio"] > 100 and hint["cost_target_exceeds_detail"]
 
 
 def test_flat_stl_keeps_normal_inspection(tmp_path):
@@ -181,3 +183,139 @@ def test_error_in_second_trial_keeps_first_verified_value(tmp_path, monkeypatch)
     monkeypatch.setattr(advice, "recommend", native_error)
     hint = inspect(tmp_path, mm.makeCube())
     assert hint["surface_mm"] == 0.006 and hint["confidence"] == "limited" and hint["stop_reason"] == "measurement"
+
+
+def test_retention_interpolates_only_between_measured_values():
+    points = [[0.001, 0.8], [0.004, 0.2]]
+    assert tc.threshold(points, 0.90) == {"bound": "below", "mm": 0.001}
+    assert tc.threshold(points, 0.20) == {"bound": "measured", "mm": 0.004}
+    assert tc.threshold(points, 0.50)["mm"] == pytest.approx(0.002)
+    assert tc.threshold(points, 0.10) == {"bound": "above", "mm": 0.004}
+    assert tc.retained_fraction(points, 0.002) == pytest.approx(0.5)
+    assert tc.retained_fraction(points, 0.005) is None
+    assert tc.threshold([], 0.50) == {"bound": "unknown", "mm": None}
+    curve = dict(
+        points=points,
+        source_area_mm2=5,
+        source_faces=1000,
+        dimensions_mm=[1, 1, 1],
+        q90={"bound": "interpolated", "mm": 0.006},
+    )
+    hint = dict(curve=curve, surface_mm=0.007, physical_floor_mm=0.002)
+    assert tc.current_metrics(hint, 0.003)["below_useful_range"]
+    assert not tc.current_metrics(hint, 0.004)["below_useful_range"]
+
+
+def test_cost_target_recalculates_retention_and_separates_unsafe_steps():
+    # At .002 the source shrinks tenfold. Reusing the .001 denominator
+    # would underestimate the first affordable step by a factor of three.
+    curve = dict(
+        points=[[0.001, 1.0], [0.002, 0.1], [0.5, 0.1]],
+        source_faces=1000,
+        dimensions_mm=[1, 2, 3],
+        source_area_mm2=0.18,
+        q90={"bound": "interpolated", "mm": 0.0011},
+    )
+    start, finer = tc.cost_at(curve, 0.002), tc.cost_at(curve, 0.001)
+    assert start["estimated_voxel_faces"] * 4 == finer["estimated_voxel_faces"]
+    assert finer["bbox_cells"] == 1002 * 2002 * 3002
+    assert start["voxel_ratio"] > finer["voxel_ratio"] > 100
+    hint = dict(
+        status="recommended", surface_mm=0.003, physical_floor_mm=0.001, curve=curve, voxel_detail_limit_mm=0.004
+    )
+    priced = tc.priced_advice(hint, 0.001)
+    assert priced["cost_target_mm"] == 0.006 and priced["cost_target_exceeds_detail"]
+    assert priced["voxel_mm"] <= 0.004
+    assert tc.cost_at(curve, priced["cost_target_mm"])["voxel_ratio"] == 100
+    unsafe = tc.priced_advice(priced, 0.001, preflight=dict(estimated_surface_faces=360000, grid_cells=8), grid=[2] * 3)
+    assert unsafe["cost_target_exceeds_detail"] and unsafe["voxel_mm"] is None
+    hint["voxel_detail_limit_mm"] = 0.02
+    priced = tc.priced_advice(hint, 0.001)
+    assert priced["voxel_mm"] == 0.006
+    preflight = dict(estimated_surface_faces=1_440_000, grid_cells=500)
+    prepared = tc.priced_advice(priced, 0.001, preflight=preflight, grid=[10, 10, 5])
+    assert prepared["voxel_mm"] == 0.012 and prepared["current"]["bbox_cells"] == 500
+    assert tc.current_metrics(prepared, 0.002)["voxel_ratio"] == start["voxel_ratio"]
+    assert tc.priced_advice(prepared, 0.001) == priced
+    assert tc.current_metrics(dict(hint, curve=dict(curve, points=[])), 0.001)["voxel_ratio_lower_bound"] == 360
+
+
+def test_retention_matches_fresh_qem_and_spatial_sample_preserves_source():
+    mesh = mm.makeUVSphere(1, 180, 160)
+    info = dict(basic_info(mesh, mm), area_mm2=mesh.area())
+    original = mn.getNumpyFaces(mesh.topology).copy()
+    timer = advice._TrialProgress(time.monotonic() + 30)
+    full = tc.measure(mesh, mm, info, timer)
+    subset = tc.measure(mesh, mm, info, timer, whole_mesh_limit=50000)
+    assert full["scope"] == "source" and full["complete"] and subset["complete"]
+    assert subset["scope"] == "spatial_sample" and subset["counted_faces"] < subset["trial_faces"] < len(original)
+    assert len(full["points"]) >= 13
+    for q in (0.002, 0.005, 0.02):
+        independent = mm.Mesh(mesh)
+        opts = mm.DecimateSettings()
+        opts.maxError = q * full["error_scale"]
+        opts.angleWeightedDistToPlane = True
+        opts.stabilizer = 1e-6
+        opts.maxAngleChange = -1
+        opts.tinyEdgeLength = 0
+        opts.touchBdVerts = False
+        mm.decimateMesh(independent, opts)
+        ratio = independent.topology.numValidFaces() / len(original)
+        assert tc.retained_fraction(full["points"], q) == pytest.approx(ratio, abs=0.015)
+        assert tc.retained_fraction(subset["points"], q) == pytest.approx(ratio, abs=0.05)
+    assert np.array_equal(mn.getNumpyFaces(mesh.topology), original)
+
+
+def test_manufacturing_and_world_coordinate_floors(tmp_path):
+    sphere = mm.makeUVSphere(1, 48, 48)
+    fine = inspect(tmp_path, sphere, quality_mm=0.001, production_resolution_mm=0)
+    assert fine["surface_mm"] == round(fine["curve"]["q50"]["mm"] / 2, 3)
+    process = inspect(tmp_path, sphere, quality_mm=0.001, production_resolution_mm=float(np.float32(0.025)))
+    assert process["surface_mm"] == 0.005 and process["current"]["below_useful_range"]
+    assert not tc.current_metrics(process, 0.005)["below_useful_range"]
+    sphere.transform(mm.AffineXf3f.translation(mm.Vector3f(8192, 0, 0)))
+    distant = inspect(tmp_path, sphere, production_resolution_mm=0)
+    assert distant["numeric_floor_mm"] == 8 * np.spacing(np.float32(8192))
+    assert distant["surface_mm"] >= distant["numeric_floor_mm"]
+    for invalid in (-1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            Settings(production_resolution_mm=invalid).validate()
+
+
+def test_single_sub_resolution_profile_does_not_veto_the_model(tmp_path):
+    hint = inspect(tmp_path, groove(0.0006))
+    assert hint["status"] == "recommended" and hint["surface_mm"] >= 0.002
+    assert hint["sub_resolution_profiles"] > 0
+
+
+def test_open_torn_mesh_keeps_curve_even_if_trial_topology_changes(tmp_path, monkeypatch):
+    sphere = mm.makeUVSphere(1, 72, 80)
+    faces = mn.getNumpyFaces(sphere.topology)
+    sphere.topology.deleteFaces(mn.faceBitSetFromBools(np.arange(len(faces)) % 43 == 0))
+    pair = mn.meshFromFacesVerts(
+        np.array([[0, 1, 2], [2, 1, 3]], dtype=np.int32),
+        np.array([[2, 0, 0], [2, 0.001, 0], [2, 0, 0.001], [2, 0.001, 0.001]], dtype=np.float32),
+    )
+    sphere.addMesh(pair)
+    # Force the same local failure on every crop. The independent curve still exists.
+    monkeypatch.setattr(advice, "propose_reduction", lambda *a, **kw: (mm.makeCube(), []))
+    hint = inspect(tmp_path, sphere)
+    assert hint["body_count"] > hint["sampled_bodies"] >= 1
+    assert hint["curve"]["source_faces"] == sphere.topology.numValidFaces()
+    assert hint["curve"]["complete"] and hint["surface_mm"] >= 0.002
+    assert hint["confidence"] == "limited" and hint["trials"][0]["reason"] == "patch_topology"
+
+
+def test_local_failure_cannot_erase_qem_or_offer_a_failed_step(tmp_path, monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("bad local crop")
+
+    monkeypatch.setattr(advice, "_detail_evidence", unavailable)
+    hint = inspect(tmp_path, mm.makeCube())
+    assert hint["status"] == "estimate_only" and hint["curve"]["complete"]
+    assert hint["surface_mm"] and hint["stop_reason"] == "measurement"
+    monkeypatch.undo()
+    monkeypatch.setattr(advice, "_trial", lambda *args: dict(passed=False, reason="feature_loss"))
+    hint = inspect(tmp_path, mm.makeCube())
+    assert hint["surface_mm"] is None and hint["voxel_mm"] is None and hint["curve"]["complete"]
+    assert hint["reason"] == "measured_detail_conflict"

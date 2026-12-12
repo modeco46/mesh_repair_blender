@@ -60,7 +60,9 @@ def check_large_repair(addon):
     runtime, checked = finish(addon, addon._ACTIVE, timeout=180)
     hint = checked["tolerance_advice"]
     assert runtime.stage == "Готово" and checked["info"]["triangles"] == 2_159_998
-    assert 0 <= hint["elapsed_seconds"] <= 5.1 and hint["status"] in {"unavailable", "recommended"}, hint
+    assert 0 <= hint["elapsed_seconds"] <= hint["budget_seconds"] + .2 and hint["budget_seconds"] == 12, hint
+    assert hint["curve"]["scope"] == "spatial_sample" and hint["curve"]["counted_faces"] < 50000, hint
+    assert hint["current"]["voxel_ratio"] > 0 and hint["surface_mm"] >= .002, hint
     assert abs(bpy.context.scene.mesh_repair_settings.quality_mm-.01) < 1e-6
     print("INSTALLED_DENSE_ADVICE", hint["status"], hint["reason"], hint["surface_mm"],
           hint["elapsed_seconds"], checked["elapsed_seconds"])
@@ -311,6 +313,9 @@ def check_single_shell(addon):
         assert paused['status'] == 'voxel_fallback_available' and not paused['voxel_passes']
         assert runtime.voxel_retry_available and runtime.message.startswith('Примерно ') and not source.hide_get()
         assert paused['voxel_estimate']['estimated_seconds'] > 0 and 'ячеек' not in runtime.message
+        hint = paused['tolerance_advice']
+        assert addon._current_advice(bpy.context) == hint and hint['current']['voxel_ratio'] > 0
+        assert hint['origin'] == 'voxel_preflight' and not bpy.ops.mesh_repair.apply_tolerance.poll()
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
         runtime, resumed = finish(addon, addon._ACTIVE)
         assert runtime.stage == 'Готово' and not runtime.voxel_retry_available, runtime.message
@@ -414,7 +419,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.8.0" and report["engine_revision"] == "blender-1.8.0"
+    assert report["blender_addon_version"] == "1.8.1" and report["engine_revision"] == "blender-1.8.1"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

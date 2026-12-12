@@ -22,6 +22,7 @@ from bpy_extras.io_utils import ExportHelper
 
 from .bridge import create_mesh_object, write_selected_stl
 from . import heatmap
+from .core.tolerance_curve import current_metrics, RATIO_TARGET
 
 
 with Path(__file__).with_name("blender_manifest.toml").open("rb") as manifest:
@@ -42,7 +43,7 @@ def _selection_key(context):
     return (scene.session_uid, scene.frame_current_final, scene.unit_settings.scale_length, tuple(objects),
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
             settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
-            settings.restore_sharp_edges)
+            settings.restore_sharp_edges, settings.production_resolution_mm)
 
 
 def _current_advice(context):
@@ -81,6 +82,10 @@ class MeshRepairSettings(PropertyGroup):
     quality_mm: FloatProperty(
         name="Допуск, мм", description="Шаг ремонта. При обычном упрощении единичные участки могут превысить допуск до 12%", default=0.02,
         min=0.001, max=0.5, precision=3, update=_quality_changed,
+    )
+    production_resolution_mm: FloatProperty(
+        name="Разрешение производства, мм", default=.010, min=0., soft_max=1., precision=3,
+        description="При подборе допуска используется пятая часть разрешения. Ноль отключает этот ориентир",
     )
     collapse_coplanar: BoolProperty(name="Схлопывать плоскости", default=True)
     coplanar_angle_deg: FloatProperty(
@@ -145,6 +150,7 @@ def _redraw(context):
 def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
     return {
         "quality_mm": settings.quality_mm,
+        "production_resolution_mm": settings.production_resolution_mm,
         "collapse_coplanar": settings.collapse_coplanar,
         "coplanar_angle_deg": settings.coplanar_angle_deg,
         "simplify_curved": settings.simplify_curved,
@@ -322,6 +328,8 @@ def _finish_job(context, job):
             report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
             report["blender_source_objects"] = job["source_names"]
             report["blender_mm_per_unit"] = job["mm_per_unit"]
+            if _ADVICE is not None and _ADVICE["job_id"] == job["id"]:
+                _ADVICE["report"] = report.get("tolerance_advice")
             text = _store_report(job["result_name"], report)
             runtime.report_text = text.name
             _update_summary(runtime, report, job["operation"])
@@ -358,8 +366,6 @@ def _finish_job(context, job):
             _CACHED_JOB_DIR = job["directory"]
             retain_job = True
         else:
-            if _ADVICE is not None and _ADVICE.get("job_id") == job["id"]:
-                _ADVICE["report"] = (report or {}).get("tolerance_advice")
             runtime.message = "Проверка завершена."
         runtime.progress = 100
         runtime.stage = "Готово"
@@ -443,12 +449,13 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         else:
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
-            if operation == "check":
-                key = _selection_key(context)
-                _ADVICE = {"key": key, "job_id": job["id"],
-                           "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
-                                       for uid in (obj.session_uid, obj.data.session_uid)}}
+            previous = _current_advice(context) if operation == "repair" else None
+            _ADVICE = {"key": _selection_key(context), "job_id": job["id"], "report": previous,
+                       "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
+                                   for uid in (obj.session_uid, obj.data.session_uid)}}
             values = _settings_dict(settings, force_no_sharp, request_voxels)
+            if previous and previous.get("origin") == "check" and previous.get("curve", {}).get("complete"):
+                values["checked_advice"] = previous
             if rebuild_back:
                 values["voxelize_capped_relief"] = True
             job["settings"].write_text(json.dumps(values, indent=2), encoding="utf-8")
@@ -679,25 +686,79 @@ def _draw_advice(box, context, width):
     if not advice:
         return
     runtime = _runtime(context)
+    settings = context.scene.mesh_repair_settings
+    line_width = max(12, int((width - 30) / 7))
+
+    def note(message):
+        for line in textwrap.wrap(message, width=line_width):
+            box.label(text=line)
+
+    def mm(value):
+        return f"{value:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " мм"
+
+    metrics = current_metrics(advice, settings.quality_mm)
+    lower_bound = metrics.get("voxel_ratio_lower_bound", advice.get("voxel_ratio_lower_bound"))
+    if lower_bound is not None and runtime.voxel_retry_available:
+        _metric(box, "Воксели / исходник", f"≈ {lower_bound:,.0f}×".replace(",", " "))
+    if metrics:
+        fraction = metrics["remaining_fraction"]
+        if fraction is not None:
+            _metric(box, "Грани после QEM", "< 1 %" if 0 < fraction < .01 else f"≈ {fraction:.0%}")
+        threshold = advice["curve"]["q90"]
+        if threshold["mm"] is not None:
+            sign = {"below": "< ", "above": "> "}.get(threshold["bound"], "≈ ")
+            _metric(box, "Порог 90 %", sign + mm(threshold["mm"]))
+        ratio = metrics["voxel_ratio"]
+        if ratio is not None:
+            _metric(box, "Воксели / QEM", "< 1×" if ratio < 1 else f"≈ {ratio:,.0f}×".replace(",", " "))
+        if metrics["below_useful_range"]:
+            note("Для упрощения допуск излишне мал")
+        if runtime.voxel_retry_available and ratio is not None and ratio > RATIO_TARGET:
+            target = advice.get("cost_target_mm")
+            if target is not None:
+                if advice.get("voxel_mm") != target:
+                    _metric(box, "Для ≤ 100×", mm(target))
+                if advice.get("cost_target_exceeds_detail"):
+                    note("Шаг превышает предел для сохранения деталей")
+                elif advice.get("voxel_detail_limit_mm") is None:
+                    note("Для этого шага проверьте толщину")
+            elif advice["curve"]["complete"]:
+                note("В диапазоне до 0,5 мм выше 100×")
+
     q = _advised_quality(context, advice)
+    if advice.get("status") == "estimate_only":
+        if not runtime.voxel_retry_available and advice["surface_mm"] is not None:
+            _metric(box, "По кривой QEM", mm(advice["surface_mm"]))
+        note("Проверка деталей не завершена")
+        return
+    if (runtime.voxel_retry_available and advice.get("status") == "recommended"
+            and (metrics.get("voxel_ratio") or 0) > RATIO_TARGET and q is None
+            and advice.get("voxel_detail_limit_mm") is not None):
+        _metric(box, "Для деталей ≤", mm(advice["voxel_detail_limit_mm"]))
+        return
     if q is None:
+        if advice.get("reason") == "wall_floor_conflict":
+            _metric(box, "Размер детали", mm(advice["limiting"]["size_mm"]))
+            _metric(box, "Предел шага", mm(advice["detail_limit_mm"]))
         message = {
-            "time_budget": "За 5 с недостаточно данных для оценки",
-            "below_minimum": "Оценка ниже 0,001 мм",
+            "time_budget": "Недостаточно измерений за отведённое время",
+            "wall_floor_conflict": "Для этой детали нужен шаг ниже нижней границы",
+            "measured_detail_conflict": "На минимальном шаге теряется измеренная деталь",
             "flat": "Плоская поверхность без толщины",
-            "precision": "Точности координат недостаточно",
+            "precision": "Нижняя граница выше диапазона допуска",
         }.get(advice.get("reason"), "Допуск оценить не удалось")
         if runtime.voxel_retry_available and advice.get("status") == "recommended":
-            message = ("Воксельный шаг меньше 0,001 мм" if advice.get("voxel_below_minimum")
-                       else "Толщина для вокселей не определена")
-        for line in textwrap.wrap(message, width=max(12, int((width - 30) / 7))):
-            box.label(text=line)
+            message = ("Шаг для деталей ниже допустимого" if advice.get("voxel_below_minimum")
+                       else "Толщина для вокселей не подтверждена")
+        note(message)
         return
     label = "Для вокселей" if runtime.voxel_retry_available else "Рекомендуется"
-    _metric(box, label, f"{q:.3f} мм".replace(".", ","))
+    if runtime.voxel_retry_available and q == advice.get("cost_target_mm"):
+        label = "Для ≤ 100×"
+    _metric(box, label, mm(q))
     if advice.get("confidence") == "limited":
         box.label(text="Оценка ограничена")
-    if abs(context.scene.mesh_repair_settings.quality_mm - q) > .00001:
+    if abs(settings.quality_mm - q) > .00001:
         box.operator("mesh_repair.apply_tolerance", text="Применить допуск")
 
 
@@ -772,6 +833,8 @@ class MESHREPAIR_PT_panel(Panel):
         if settings.show_advanced:
             advanced = layout.box().column()
             advanced.enabled = not runtime.busy
+            advanced.label(text="Разрешение производства")
+            advanced.prop(settings, "production_resolution_mm", text="мм")
             advanced.prop(settings, "restore_sharp_edges")
             advanced.prop(settings, "collapse_coplanar")
             if settings.collapse_coplanar:

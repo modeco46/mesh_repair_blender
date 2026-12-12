@@ -68,6 +68,18 @@ def main():
             events = []
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
             assert any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
+            labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
+            assert {"Грани после QEM", "Порог 90 %", "Воксели / QEM"} <= set(labels)
+            initial = addon.current_metrics(hint, settings.quality_mm)
+            settings.quality_mm = .001
+            assert addon._current_advice(context) is hint
+            updated = addon.current_metrics(hint, settings.quality_mm)
+            assert updated["below_useful_range"] and updated["voxel_ratio"] > initial["voxel_ratio"]
+            settings.quality_mm = .02
+            assert abs(settings.production_resolution_mm - .01) < 1e-7
+            settings.production_resolution_mm = .025
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()
+            settings.production_resolution_mm = .01
             source.select_set(False)
             assert not bpy.ops.mesh_repair.apply_tolerance.poll()
             source.select_set(True)
@@ -88,6 +100,16 @@ def main():
             source.data.vertices[0].co.x -= .125
             source.data.update()
             context.view_layer.update()
+            assert bpy.ops.mesh_repair.check_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
+            checked = addon._ACTIVE
+            assert checked["process"].wait(timeout=60) == 0
+            modal._mesh_repair_job_id = checked["id"]
+            assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
+            settings.quality_mm = .03
+        elif operation == "repair":
+            report = json.loads(bpy.data.texts[runtime.report_text].as_string())
+            assert report["tolerance_advice"]["origin"] == "check"
+            assert abs(report["tolerance_advice"]["current"]["quality_mm"] - .03) < 1e-6
     result = runtime.result_object
     assert result != source and source.hide_get()
     assert not any(face.use_smooth for face in result.data.polygons)
@@ -106,6 +128,7 @@ def main():
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
     operators = [args[0] for name, args, _ in events if name == "operator"]
     assert operators[-1] == "mesh_repair.save_report"
+    assert "production_resolution_mm" in [args[1] for name, args, _ in events if name == "prop"]
     # Refuse a stale snapshot after manual geometry edits.
     result.data.vertices[0].co.x += 1
     try:

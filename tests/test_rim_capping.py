@@ -152,6 +152,22 @@ def test_failed_surface_repair_preflights_a_large_capped_back_and_rebuilds_it_on
     report = paused.value.report
     assert report['voxel_preflight']['capped_relief'] and not report['voxel_passes']
     assert report['voxel_estimate']['estimated_seconds'] > 0
+    hint = report['tolerance_advice']
+    assert hint['origin'] == 'voxel_preflight' and hint['status'] == 'estimate_only'
+    assert hint['curve']['source_faces'] == report['before']['triangles']
+    assert hint['current']['estimated_voxel_faces'] == report['voxel_preflight']['estimated_surface_faces']
+    assert hint['current']['voxel_ratio'] > 0 and hint['voxel_mm'] is None
+
+    from mesh_repair_blender.core import advice
+    from mesh_repair_blender.core.inspection import inspect_mesh
+    checked = inspect_mesh(model, settings=replace(settings, quality_mm=.01))['tolerance_advice']
+    monkeypatch.setattr(advice, 'preflight_advice', lambda *args: pytest.fail('unnecessary second QEM measurement'))
+    with pytest.raises(engine.VoxelFallbackRequired) as measured:
+        run(model, settings=settings, work_dir=tmp_path/'checked', checked_advice=checked)
+    reused = measured.value.report['tolerance_advice']
+    assert reused['origin'] == 'check' and reused['curve'] == checked['curve']
+    assert reused['current']['quality_mm'] == .025 and checked['current']['quality_mm'] == .01
+    assert reused['current']['grid'] == report['voxel_estimate']['grid']
 
     class ReachedVolume(Exception):
         pass

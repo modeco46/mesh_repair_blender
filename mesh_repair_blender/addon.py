@@ -547,8 +547,11 @@ class MESH_REPAIR_OT_check_selected(_MeshRepairModal, Operator):
 
 
 def _advised_quality(context, advice):
-    key = "voxel_mm" if _runtime(context).voxel_retry_available else "surface_mm"
-    return advice.get(key) if advice and advice.get("status") == "recommended" else None
+    if not advice or advice.get("status") != "recommended":
+        return None
+    if _runtime(context).voxel_retry_available:
+        return advice.get("tested_surface_mm") or advice.get("voxel_mm")
+    return advice.get("surface_mm")
 
 
 class MESH_REPAIR_OT_apply_tolerance(Operator):
@@ -696,6 +699,20 @@ def _draw_advice(box, context, width):
     def mm(value):
         return f"{value:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " мм"
 
+    if runtime.voxel_retry_available:
+        faces = advice.get("preflight_faces")
+        if faces:
+            count = (f"{faces/1e9:.2f} млрд" if faces >= 1e9 else
+                     f"{faces/1e6:.1f} млн" if faces >= 1e6 else
+                     f"{faces/1e3:.0f} тыс." if faces >= 1e4 else str(faces))
+            _metric(box, "Граней вокселей", "≈ " + count.replace(".", ","))
+        if advice.get("tested_surface_mm") is not None:
+            _metric(box, "Проба без вокселей", mm(advice["tested_surface_mm"]))
+            if _advised_quality(context, advice) is not None:
+                box.operator("mesh_repair.apply_tolerance", text="Применить допуск")
+            else:
+                note("Проверьте сохранность деталей")
+            return
     metrics = current_metrics(advice, settings.quality_mm)
     lower_bound = metrics.get("voxel_ratio_lower_bound", advice.get("voxel_ratio_lower_bound"))
     if lower_bound is not None and runtime.voxel_retry_available:

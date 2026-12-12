@@ -84,6 +84,13 @@ def repair_boolean_residual(reference, current, info, mm, q, acceleration, folde
         return current, info, audit
 
     def check(candidate, method):
+        if method == 'bounded_vertex_shift':
+            # Cheap rejection only. Even a clean local copy must pass the
+            # full check below, including contacts outside the old seam.
+            from .collisions import region_collisions
+            local = region_collisions(candidate, region, mm)
+            if local is not None and local.any():
+                return None
         if not candidate.topology.isClosed() or not candidate.topology.checkValidity():
             return None
         if mm.findSelfCollidingTriangles(mm.MeshPart(candidate), outCollidingPairs=None):

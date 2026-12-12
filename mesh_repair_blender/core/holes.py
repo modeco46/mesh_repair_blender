@@ -133,10 +133,38 @@ def fill_planar_group(mesh, edges, expected_area, max_faces, mm, *, projection=N
     return candidate, patch.count()
 
 
+def _fixed_rim_retry(work, edge, edges, mm, job, deadline):
+    """Recover a failed curved fill without moving existing vertices or smoothing."""
+    from meshlib import mrmeshnumpy as mn
+    from .adaptive import retry, check_deadline
+    with retry(job, 'fixed_rim', deadline) as (attempt, stop):
+        if attempt is None:
+            return None
+        try:
+            alternative = mm.Mesh(work)
+            params = mm.FillHoleParams()
+            params.metric = mm.getUniversalMetric(alternative)
+            mm.fillHole(alternative, edge, params)
+            check_deadline(stop)
+            patch = alternative.topology.getValidFaces()-work.topology.getValidFaces()
+            if (patch.count() != edges-2 or alternative.topology.findNumHoles() != work.topology.findNumHoles()-1
+                    or not alternative.topology.checkValidity()
+                    or not np.array_equal(mn.getNumpyVerts(alternative), mn.getNumpyVerts(work))
+                    or patch_collisions(work, alternative, patch, mm).any()):
+                attempt['reason'] = 'unsafe_patch'
+                return None
+            check_deadline(stop)
+            attempt.update(accepted=True, patch_triangles=patch.count())
+            return alternative
+        except (TimeoutError, RuntimeError, ValueError, MemoryError) as exc:
+            attempt['reason'] = str(exc)
+            return None
+
+
 def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=lambda text: None,
                       max_diameter_mm=10.0, max_boundary_edges=2048,
                       max_patch_faces=50000, time_budget_seconds=60.0,
-                      defer_intersections=False):
+                      defer_intersections=False, *, job=None):
     """Defer colliding patches only when the caller owns repair/rollback."""
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
@@ -256,6 +284,14 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
                         report['pending_local_fix'] += 1
         except RuntimeError as exc:
             item.update(reason='patch_native_error', detail=str(exc))
+        if (job is not None and not flat and len(ids)-2 <= max_patch_faces and
+                item.get('reason') in {'patch_not_closed', 'patch_native_error', 'patch_work_limit'}):
+            alternative = _fixed_rim_retry(work, edge, len(ids), mm, job, started+time_budget_seconds)
+            if alternative is not None:
+                work = alternative
+                item.update(accepted=True, method='fixed_rim_retry', patch_triangles=len(ids)-2,
+                            first_rejection=item.pop('reason'))
+                report['filled'] += 1
         if not item.get('accepted'):
             report['rejected'] += 1
         item['elapsed_seconds'] = time.monotonic()-attempt

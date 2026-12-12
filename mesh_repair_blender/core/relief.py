@@ -431,11 +431,12 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
         if settings.request_voxel_fallback and (len(group_sizes) != n or any(r and not p for _, r, p in bodies)):
             return None
         supports = {}
+        cap_cache = {}
         shifted = False
         while True:
             try:
                 return _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tracker, report,
-                                    folder, started, deadline)
+                                    folder, started, deadline, cap_cache)
             except (ValueError, RuntimeError) as exc:
                 if time.monotonic() >= deadline:
                     raise
@@ -468,7 +469,34 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             tracker.checkpoint({'relief_backing': clean_json(audit)})
 
 
-def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tracker, report, folder, started, deadline):
+def _verify_join(exposed, source, mm, settings, report, deadline):
+    """Spend the remaining seam margin only on an inconclusive or near-limit join."""
+    from .adaptive import retry, check_deadline
+    q = settings.quality_mm
+    proof = check_exposed_join(exposed, source, .8*q, report['acceleration'], mm)
+    if (proof['verified'] or settings.strict_tolerance or proof.get('reason') not in {
+            'sample_exceeds_tolerance', 'verification_work_limit', 'distance_not_confirmed'}
+            or not proof.get('max_deviation_mm', math.inf) <= .95*q):
+        return proof
+    # Reuse the exact trace. Repeating the Boolean can introduce different slivers.
+    with retry(report, 'verify_exposed_join', deadline) as (trial, stop):
+        if trial is None:
+            return proof
+        trial.update(initial=proof, limit_mm=.95*q)
+        try:
+            checked = check_exposed_join(exposed, source, .95*q, report['acceleration'], mm,
+                                         progress=lambda _: check_deadline(stop))
+            check_deadline(stop)
+        except (TimeoutError, ValueError, RuntimeError, MemoryError) as exc:
+            trial['reason'] = str(exc)
+            return proof
+        checked['adaptive'] = True
+        trial.update(accepted=checked['verified'], proof=checked)
+        return checked
+
+
+def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tracker, report, folder, started, deadline,
+                 cap_cache):
     from .engine import diagnostics, valid
     audit = report['relief_backing']
     group_sizes = audit['group_sizes']
@@ -489,7 +517,13 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                 raise ValueError('Неплоская кромка выступает за границы соседних тел.')
     tracker.update(18, 'Закрытие задних контуров рельефа')
     use_blender = n > 1 or any(len(ring.vertices) > 30 for _, rings, _ in bodies for ring in rings)
-    templates = _blender_caps(bodies, mm, folder, deadline, audit) if use_blender else {}
+    # The input rims and IDs are unchanged when only the support plane changes.
+    # Run Blender once per job. Every lid is still checked in its new position.
+    if use_blender and 'templates' not in cap_cache:
+        cap_cache['templates'] = _blender_caps(bodies, mm, folder, deadline, cap_cache)
+    if 'blender_fill_error' in cap_cache:
+        audit['blender_fill_error'] = cap_cache['blender_fill_error']
+    templates = cap_cache.get('templates', {})
     operands = [mm.Mesh() for _ in range(group_count)]
     hidden_faces = [mm.FaceBitSet() for _ in range(group_count)]
     traced_faces = [mm.FaceBitSet() for _ in range(group_count)]
@@ -551,7 +585,9 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
             if traced.any():
                 part, exposed = _arrangement(part, 'union', mm, folder, deadline,
                                              interior_only_faces=hidden, trace_faces=traced)
-                proof = check_exposed_join(exposed, mesh, .8*settings.quality_mm, report['acceleration'], mm)
+                proof = _verify_join(exposed, mesh, mm, settings, report, deadline)
+                if proof['verified'] and proof.get('adaptive'):
+                    audit['adaptive_join'] = True
                 audit.setdefault('exposed_joins', []).append(proof)
                 if not proof['verified']:
                     raise ValueError('Наружная часть соединения выходит за допустимое расстояние от исходной поверхности.')

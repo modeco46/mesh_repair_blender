@@ -81,6 +81,38 @@ def surface_fidelity(source, candidate, mm, quality, acceleration):
             'accepted': math.isfinite(reverse) and reverse <= quality and measured['vertices_over_quality'] == 0}
 
 
+def _test_larger_step(source, candidate, check, mm, settings, report, deadline):
+    """Recheck an already closed, collision-free candidate. Never raise the repair's q."""
+    from .adaptive import retry, check_deadline
+    if settings.strict_tolerance or not source.topology.isClosed():
+        return
+    errors = [check['result_to_operands_mm'], check['exterior_to_result_mm']]
+    if not all(map(math.isfinite, errors)):
+        return
+    q = settings.quality_mm
+    step = math.ceil(max(errors)*1000)/1000
+    # The value actually used by Blender is float32.
+    if float(np.float32(step)) < max(errors):
+        step = round(step+.001, 3)
+    previous = report.get('adaptive_repair', {}).get('tested_surface_mm', math.inf)
+    limit = report.get('tolerance_advice', {}).get('detail_limit_mm')
+    if not q < step <= min(.5, 2*q, limit if limit is not None else .5) or step >= previous:
+        return
+    with retry(report, 'test_surface_step', deadline) as (trial, stop):
+        if trial is None:
+            return
+        trial['quality_mm'] = step
+        try:
+            evidence = surface_fidelity(source, candidate, mm, float(np.float32(step)), report['acceleration'])
+            check_deadline(stop)
+        except (TimeoutError, RuntimeError, ValueError, MemoryError) as exc:
+            trial['reason'] = str(exc)
+            return
+        trial.update(accepted=evidence['accepted'], fidelity=evidence)
+        if evidence['accepted']:
+            report['adaptive_repair']['tested_surface_mm'] = step
+
+
 def _stl_connectivity(mesh, filename, mm, expected, shell_sizes):
     from .engine import diagnostics, valid
     mm.saveMesh(mesh, filename)
@@ -294,7 +326,8 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
         edits = {'warnings': [], 'acceleration': audit['acceleration']}
         reference = mesh
         mesh, info = repair_reconstruction_intersections(mesh, info, mm, settings, tracker, edits, lambda _: None,
-                                                       try_roundoff_repair=True, stage='Исправление пересечений после Boolean')
+                                                       try_roundoff_repair=True, deadline=deadline,
+                                                       stage='Исправление пересечений после Boolean')
         audit.setdefault('rounding_repairs', []).append(edits['reconstruction_local_repair'])
         if 0 < info['self_intersecting_faces'] <= 64:
             from .boolean_seams import repair_boolean_residual
@@ -323,32 +356,88 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
     return mesh, info
 
 
-def _condition_operand(part, mm, q, *, region=None):
+def _condition_operand(part, mm, q, *, region=None, scale=1., limit=.5, audit=None):
     from .engine import same_closed_surface_topology, topology_info
     candidate = mm.Mesh(part)
     params = mm.DecimateSettings()
     if region is not None:
         params.region = region
     params.optimizeVertexPos = False
-    params.maxError, params.tinyEdgeLength = .1*q, .025*q
+    params.maxError, params.tinyEdgeLength = .1*q*scale, .025*q*scale
     params.angleWeightedDistToPlane, params.stabilizer, params.maxAngleChange = True, 1e-6, -1
     mm.decimateMesh(candidate, params)
     candidate.pack()
     after = topology_info(candidate, mm)
     measured = math.sqrt(mm.findMaxDistanceSq(mm.MeshPart(part), mm.MeshPart(candidate)))
-    if (after['closed'] and after['topology_valid'] and math.isfinite(measured) and measured <= .5*q and
-            same_closed_surface_topology(topology_info(part, mm), after)):
+    compatible = (after['closed'] and after['topology_valid'] and
+                  same_closed_surface_topology(topology_info(part, mm), after))
+    if audit is not None:
+        audit.update(triangles=after['triangles'], topology_preserved=compatible, scale=scale,
+                     distance_mm=measured, limit_mm=limit*q)
+    if compatible and math.isfinite(measured) and measured <= limit*q:
         return candidate, measured
     return part, None
 
 
-def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadline, multiple):
+def _retry_operand(original, part, mm, settings, tracker, report, operand, folder, deadline):
+    """Try a different edge ordering on just the failed operand, starting from its original."""
+    from .adaptive import check_deadline, retry
+    from .engine import DENSE_MESH_FACES
+    first = operand.get('conditioning')
+    q = settings.quality_mm
+    if (not first or not first['topology_preserved'] or first['triangles'] >= operand['triangles']
+            or operand['triangles'] >= DENSE_MESH_FACES or not first['distance_mm'] <= q):
+        return None
+    with retry(report, 'condition_operand', deadline) as (trial, stop):
+        if trial is None:
+            return None
+        trial['operand'] = len(report['surface_union']['operands'])-1
+        tracker.update(34, 'Повторная подготовка повреждённой оболочки')
+        try:
+            # Increase the *internal* QEM scale when tiny edges survived. When
+            # close to q, reduce it instead. Never compound the two decimations.
+            scale = 1.5 if first['distance_mm'] <= .75*q else .75
+            prepared, distance = _condition_operand(original, mm, q, scale=scale, limit=.75, audit=trial)
+            if distance is None or trial['triangles'] >= operand['triangles']:
+                trial['reason'] = 'conditioning_rejected'
+                return None
+            if trial['triangles'] == part.topology.numValidFaces() and distance == operand['conditioning_distance_mm']:
+                trial['reason'] = 'unchanged_conditioning'
+                return None
+            check_deadline(stop)
+            candidate = _exact(prepared, 'union', mm, folder, stop)
+            check_deadline(stop)
+            candidate, info = _clean(candidate, mm, settings, tracker, report['surface_union'], folder, stop)
+            check_deadline(stop)
+            trial['accepted'] = True
+            operand['adaptive_conditioning'] = True
+            return candidate, info
+        except (ValueError, RuntimeError, OSError, MemoryError, subprocess.TimeoutExpired) as exc:
+            trial['reason'] = str(exc)
+            return None
+
+
+def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadline, multiple, *, restore=False):
     # Positive-winding union can produce sub-float slivers in a folded solid.
     # Its exterior facets are a second representation of this operand. Keep the
     # other operands untouched and verify the rebuilt assembly against the source.
-    if not settings.strict_tolerance:
-        part, operand['conditioning_distance_mm'] = _condition_operand(part, mm, settings.quality_mm)
-    operand['attempts'] = []
+    audit = report['surface_union']
+    original = part
+    if not settings.strict_tolerance and not restore:
+        operand['conditioning'] = {}
+        part, operand['conditioning_distance_mm'] = _condition_operand(part, mm, settings.quality_mm,
+                                                                      audit=operand['conditioning'])
+    operand.setdefault('attempts', [])
+    first = operand.get('conditioning') if not restore else None
+    # A useful reduction narrowly failed the internal half-step test. Try
+    # another preparation before paying for an unconditioned arrangement.
+    early = first is not None and .5*settings.quality_mm < first['distance_mm'] <= .75*settings.quality_mm
+    if early:
+        recovered = _retry_operand(original, part, mm, settings, tracker, report, operand, folder, deadline)
+        if recovered is not None:
+            operand['early_conditioning'] = True
+            operand['attempts'].append({'operation': 'reconditioned_union', 'accepted': True})
+            return recovered
     for operation in (('union', 'exterior') if multiple else ('union',)):
         item = {'operation': operation}
         operand['attempts'].append(item)
@@ -357,6 +446,11 @@ def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadlin
             candidate, info = _clean(candidate, mm, settings, tracker, audit, folder, deadline)
         except (RuntimeError, ValueError) as exc:
             item.update(accepted=False, reason=str(exc))
+            if operation == 'union' and not early and not restore:
+                recovered = _retry_operand(original, part, mm, settings, tracker, report, operand, folder, deadline)
+                if recovered is not None:
+                    operand['attempts'].append({'operation': 'reconditioned_union', 'accepted': True})
+                    return recovered
             if operation == 'union' and multiple:
                 continue
             raise
@@ -364,7 +458,7 @@ def _repair_operand(part, mm, settings, tracker, audit, operand, folder, deadlin
         return candidate, info
 
 
-def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
+def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None):
     from .engine import DENSE_MESH_FACES, clean_json, valid
     started = time.monotonic()
     seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
@@ -379,8 +473,14 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
     single = info['components'] == 1
     regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
-    for route in ('repair_operands', 'exterior_arrangement'):
-        parts = []
+    parts = []
+    for route in ('repair_operands', 'restore_operands', 'exterior_arrangement'):
+        if route == 'restore_operands':
+            restore = [i for i, op in enumerate(item['operands']) if op.get('early_conditioning')]
+            if not restore or len(parts) != len(regions):
+                continue
+        if route == 'exterior_arrangement':
+            parts.clear()
         after = None
         attempt = {'method': route, 'accepted': False}
         item['attempts'].append(attempt)
@@ -412,11 +512,25 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
                     item['operands'].append(operand)
                     if damaged:
                         tracker.update(34, 'Исправление повреждённой оболочки')
-                        part, checked = _repair_operand(part, mm, settings, tracker, item, operand, folder,
+                        part, checked = _repair_operand(part, mm, settings, tracker, report, operand, folder,
                                                         deadline, not single)
                         if single:
                             after = checked
                     parts.append(part)
+            elif route == 'restore_operands':
+                # The accelerated operand was sound in isolation but the combined
+                # result failed. Keep all other solids and restore the old path.
+                for i in restore:
+                    operand = item['operands'][i]
+                    part = mesh.cloneRegion(regions[i])
+                    if part.volume() < 0:
+                        part.topology.flipOrientation()
+                    parts[i], checked = _repair_operand(part, mm, settings, tracker, report, operand, folder,
+                                                         deadline, not single, restore=True)
+                    operand.update(adaptive_conditioning=False, restored_original=True)
+                    if single:
+                        after = checked
+            if route != 'exterior_arrangement':
                 if len(parts) == 1:
                     candidate = parts[0]
                 else:
@@ -435,8 +549,19 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')
             check = attempt['fidelity'] = surface_fidelity(mesh, candidate, mm, settings.quality_mm, item['acceleration'])
             if not check['accepted'] or not valid(after):
+                if valid(after) and source is not None:
+                    _test_larger_step(source, candidate, check, mm, settings, report, deadline)
                 raise ValueError('Наружная поверхность не прошла проверку допуска.')
+            adaptive = route != 'exterior_arrangement' and any(op.get('adaptive_conditioning') for op in item['operands'])
+            if adaptive and source is not None:
+                from .adaptive import measure_exterior
+                measured = measure_exterior(source, candidate, mm, settings.quality_mm, report, 'before_reduction')
+                if measured is None:
+                    raise ValueError('Суммарное отклонение от исходника превысило допуск.')
+                item['source_deviation'] = measured
             item.update(accepted=True, method=route, elapsed_seconds=time.monotonic()-started)
+            if adaptive:
+                item['adaptive_conditioning'] = True
             attempt['accepted'] = True
             report['algorithm'] = 'surface_solid_union'
             tracker.checkpoint({'surface_union': clean_json(item)})
@@ -446,7 +571,5 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder):
             attempt['reason'] = str(exc)
             emit(f'Поверхностное объединение ({route}): {exc}')
             tracker.checkpoint({'surface_union': clean_json(item)})
-        finally:
-            parts.clear()
     item['elapsed_seconds'] = time.monotonic()-started
     return None, None

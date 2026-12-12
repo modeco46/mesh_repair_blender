@@ -508,7 +508,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     dense_surface = large_source or 2*estimate >= DENSE_MESH_FACES
     # These rims crossed another wall when smoothed. The winding sign can
     # distinguish the resulting folded surface after the fixed-rim cap closes it.
-    folded_rims = closed and any(h.get('method') == 'fixed_rim_triangulation'
+    folded_rims = closed and any(h.get('method') in {'fixed_rim_triangulation', 'fixed_rim_retry'}
                                  for h in report.get('hole_filling', {}).get('details', []))
     giant_closed = costly_closed and not folded_rims and not settings.restore_sharp_edges
     # For an explicitly requested giant grid, run just the calibrated winding
@@ -1048,7 +1048,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
 
 
 def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, report, emit, *, initial_collisions=None,
-                                        try_roundoff_repair=False,
+                                        try_roundoff_repair=False, deadline=math.inf,
                                         stage='Локальное исправление воксельной поверхности'):
     """Keep bounded partial improvements and work on remaining collisions only."""
     from . import reduction as rd
@@ -1115,6 +1115,9 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
             # vertices to move. Try the same scale used to separate STL fans.
             methods.insert(0, ('boolean_seam_relax', 0, 4, .01))
         for method, hops, iterations, fraction in methods:
+            if time.monotonic() >= deadline:
+                item.update(after=best_info, reason='local_time_budget')
+                return best, best_info
             # Only a few residual faces may use the larger, still sub-voxel,
             # correction budget. It is always checked against the same origin.
             if fraction > .25 and best_info['self_intersecting_faces'] > 64:
@@ -1308,6 +1311,11 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
     oversize = dense and original['triangles'] > OUTPUT_FACE_BUDGET
     near_budget = None
     hotspots = None
+    failed_patch = None
+    protectable = (not dense and settings.simplify_curved and original['components'] == 1
+                   and not settings.strict_tolerance and report.get('algorithm') not in
+                   {'sparse_openvdb_winding', 'closed_openvdb_level_set'})
+    guarded = report.get('adaptive_repair', {}).get('before_reduction', {}).get('accepted', False)
 
     def propose(factor, phase, base=None):
         nonlocal shellwise, prepared
@@ -1322,7 +1330,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         last_valid = None
 
         def checkpoint(candidate, stages):
-            nonlocal last_valid, near_budget, hotspots
+            nonlocal last_valid, near_budget, hotspots, failed_patch
             check = {'pass': len(stages), 'stages': stages}
             item['checkpoints'].append(check)
             if candidate.topology.numValidFaces() >= working.topology.numValidFaces():
@@ -1346,7 +1354,10 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                                             'limit_mm': params.maxInitialDist}
                     info = diagnostics(candidate, mm)
             else:
-                info = diagnostics(candidate, mm, callback)
+                geometry = {}
+                info = diagnostics(candidate, mm, callback, geometry=geometry)
+                if protectable and item['attempt'] == 2 and last_valid is None and best is None:
+                    failed_patch = (candidate, geometry['collisions'])
             if not valid(info) and mm.findDegenerateFaces(mm.MeshPart(candidate)).count():
                 cleanup_report = {'after': info, 'steps': [], 'warnings': []}
                 candidate = cleanup_exported(candidate, None, mm, settings, tracker, cleanup_report, None, emit)
@@ -1372,7 +1383,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 verification['max_deviation_mm'] = deviation
                 compact = info['triangles'] <= OUTPUT_FACE_BUDGET
                 compact_saved = compact_base or (last_valid is not None and last_valid[1]['triangles'] <= OUTPUT_FACE_BUDGET)
-                allow_local = not settings.strict_tolerance and not compact_saved
+                allow_local = (not settings.strict_tolerance and not compact_saved and
+                               not guarded and phase != 'protected_surface')
                 admissible = math.isfinite(deviation) and deviation <= target
                 if not admissible and not settings.strict_tolerance and (not oversize or compact):
                     admissible = deviation <= settings.quality_mm
@@ -1425,8 +1437,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             if phase == 'budget_endpoints':
                 options['target_faces'] = OUTPUT_FACE_BUDGET * 98 // 100
                 options['endpoint_only'] = True
-            if phase == 'protected_seed':
-                options['frozen_points'] = hotspots
+            if phase in {'protected_seed', 'protected_surface'}:
+                options.update(frozen_points=hotspots, single_pass=True)
             if phase in {'protected_seed', 'endpoint_retry', 'dense_seed', 'conservative_seed', 'compact_endpoints'}:
                 options['endpoint_only'] = True
             if not shellwise:
@@ -1542,6 +1554,34 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         # Preserve the first two historical probes for stable cases. If both
         # fail, approach zero instead of hitting the old hard floor of 0.15.
         factor = rd.SURFACE_SEED_SCALE if iteration == 0 else .3125 if iteration == 1 and best is None else (low+high)/2
+        # Two failed free placements can be caused by the same small feature.
+        # Reuse the collision set (or measure the outliers only once), and
+        # freeze that neighbourhood on a fresh copy of the repaired surface.
+        if iteration == 2 and best is None and failed_patch is not None:
+            from .adaptive import retry
+            rejected, hits = failed_patch
+            failed_patch = None
+            last = summary['attempts'][-1]
+            if (last['elapsed_seconds'] < 3. and
+                    ((last.get('reason') == 'self_intersections' and 0 < hits.count() <= 64) or
+                     last.get('reason') == 'sample_exceeds_tolerance')):
+                with retry(report, 'protect_features') as (trial, stop):
+                    if trial is not None:
+                        hotspots = (rd.collision_hotspots(rejected, hits) if hits.count() else
+                                    rd.deviation_hotspots(exported, rejected, mm, settings.quality_mm,
+                                                          report.get('acceleration')))
+                        trial.update(points=len(hotspots), cause=last['reason'])
+                        if hotspots and time.monotonic() + last['elapsed_seconds'] < stop:
+                            candidate, info, item = propose(last['error_scale'], 'protected_surface')
+                            if candidate is not None and time.monotonic() < stop:
+                                best = candidate, info, item
+                                trial['accepted'] = True
+                                summary['search_stop'] = 'accepted_protected_surface'
+                                break
+                            trial['reason'] = item.get('reason', 'time_budget')
+                        else:
+                            trial['reason'] = 'time_budget' if hotspots else 'no_isolated_defect'
+            del rejected, hits
         # Similar to disabling OptimalPlacement in MeshLab. Reuse one probe
         # from the existing budget only after three failed free placements.
         # Retain the original repaired mesh as the distance reference.
@@ -1676,7 +1716,8 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
         # already using a local allowance can still shed planar seams if it
         # passes the complete audit against that same original surface again.
         prior_local = previous.get('verification', {}).get('local_allowance', {}).get('accepted', False)
-        allow_local = not settings.strict_tolerance and (not compact_saved or prior_local)
+        guarded = report.get('adaptive_repair', {}).get('before_reduction', {}).get('accepted', False)
+        allow_local = not settings.strict_tolerance and not guarded and (not compact_saved or prior_local)
         if settings.strict_tolerance:
             admissible = math.isfinite(measured) and measured <= settings.quality_mm*.95
         elif allow_local:
@@ -1811,6 +1852,20 @@ def _removed_before_final_cleanup(report):
     return removed
 
 
+def _revert_adaptive_reduction(report, baseline, reason):
+    report['adaptive_repair']['restored_verified_surface'] = True
+    if 'removed_shells' in report:
+        report['removed_shells'] = _removed_before_final_cleanup(report)
+    for name in ('simplification', 'planar_finish', 'degenerate_cleanup'):
+        if report.get(name, {}).get('accepted'):
+            report[name].update(accepted=False, reason=reason, after=baseline['triangles'])
+    union = report.get('surface_union', {})
+    if union.get('stl_contacts', {}).get('accepted'):
+        union['stl_contacts'].update(accepted=False, reason=reason)
+    if 'retriangulated_collinear_faces' in union:
+        union['retriangulated_collinear_faces'] = 0
+
+
 def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
     """Validate the serialized CLI output and retry earlier accepted stages if needed."""
     roundtrips = report['export_attempts'] = []
@@ -1840,7 +1895,9 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
         final, restored, stage = fallbacks.pop()
         report['after'] = restored
         report['warnings'].append(f'Итоговый STL не прошёл проверку; откат стадии [{stage}] и повторная запись.')
-        if stage == 'simplification':
+        if stage == 'adaptive_reduction':
+            _revert_adaptive_reduction(report, restored, 'export_validation_failed')
+        elif stage == 'simplification':
             from .reduction import reason_text
             reason_code = 'export_validation_failed'
             report['simplification'].update(accepted=False, after=restored['triangles'], reason=reason_code,
@@ -1874,7 +1931,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.8.1',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -1949,7 +2006,17 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     from .holes import fill_simple_holes
     before_holes = mesh
     from .relief import try_relief_backing
+    from .adaptive import measure_exterior, surface_class
+    guarded = None
     relief = try_relief_backing(mesh, info, mm, settings, tracker, report, folder)
+    if relief is not None and report['relief_backing'].get('adaptive_join'):
+        measured = measure_exterior(reference, relief[1], mm, settings.quality_mm, report, 'before_reduction')
+        if measured is None:
+            report['relief_backing'].update(accepted=False, reason='source_exterior_tolerance')
+            report.pop('surface_union', None)
+            relief = None
+        else:
+            guarded = (relief[1], relief[2], measured)
     if settings.request_voxel_fallback and settings.voxelize_capped_relief and relief is None:
         raise ValueError('Не удалось повторно построить проверенную крышку на текущем выделении. Запустите обычный ремонт.')
     backing_reference = None
@@ -1964,7 +2031,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if relief is None:
         mesh, hole_report = fill_simple_holes(mesh, mm, settings.quality_mm,
             tracker.callback(18, 30, 'Заполнение простых дыр'), emit, defer_intersections=defer_patches,
-            time_budget_seconds=8.0 if dense_input else 60.0)
+            time_budget_seconds=8.0 if dense_input else 60.0,
+            job=None if dense_input or settings.strict_tolerance or settings.request_voxel_fallback else report)
     else:
         backing_reference, mesh, info, hole_report = relief
         del relief
@@ -2042,7 +2110,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                         for key in ('holes_before', 'holes_after', 'filled', 'rejected', 'skipped')}})
     del before_holes
     backing = report.get('relief_backing', {})
+    report['surface_class'] = surface_class(before if before['boundary_loops'] else info, backing_reference is not None)
     unsafe_join = (backing.get('reason_code') == 'interior_cap_on_boundary'
+                   or backing.get('reason') == 'source_exterior_tolerance'
                    or any(not p['verified'] for p in backing.get('exposed_joins', [])))
     if (repaired is None and backing_reference is None and not unsafe_join and not dense_input and not info['closed']
             and info['topology_valid'] and info['boundary_loops'] and not settings.request_voxel_fallback):
@@ -2100,7 +2170,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             report['dense_routing']['surface_route'] = 'compact_voxel_grid'
         elif repaired is None:
             from .surface_union import repair_assembly
-            repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder)
+            repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, reference)
+            if repaired is not None and report['surface_union'].get('adaptive_conditioning'):
+                guarded = (repaired, after, report['surface_union']['source_deviation'])
             if dense_input and repaired is not None:
                 report['dense_routing'].update(needs_voxels=False, surface_route=report['algorithm'])
                 report['local_repair']['reason'] = 'closed_surface_solver_first'
@@ -2118,6 +2190,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             from .advice import preflight_advice
             from .tolerance_curve import priced_advice
             budget = report['voxel_preflight']
+            tested = report.get('adaptive_repair', {}).get('tested_surface_mm')
+            if tested is not None:
+                budget['tested_surface_mm'] = tested
             try:
                 hint = report.get('tolerance_advice') or preflight_advice(reference, mm, report['before'], settings)
                 report['tolerance_advice'] = priced_advice(
@@ -2128,6 +2203,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                     'origin': 'voxel_preflight', 'status': 'unavailable', 'reason': 'measurement',
                     'voxel_ratio_lower_bound': budget['estimated_surface_faces']/report['before']['triangles'],
                     'diagnostic': str(exc)}
+            if tested is not None:
+                report['tolerance_advice']['tested_surface_mm'] = tested
+            report['tolerance_advice']['preflight_faces'] = budget['estimated_surface_faces']
             raise
         del centered
         after = report['reconstruction_validation']
@@ -2198,6 +2276,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     final = repaired
     if settings.collapse_coplanar or settings.simplify_curved:
         final = simplify_attempts(repaired, None, mm, settings, tracker, report, emit, folder, shape_reference)
+        if guarded is None and report.get('simplification', {}).get('search_stop') == 'accepted_protected_surface':
+            measured = measure_exterior(reference, repaired, mm, settings.quality_mm, report, 'before_reduction')
+            if measured is None:
+                final, report['after'] = repaired, after
+                report['simplification'].update(accepted=False, reason='source_exterior_tolerance', after=after['triangles'])
+            else:
+                guarded = (repaired, after, measured)
         if final is not repaired and array_output is None:
             fallbacks.append((repaired, after, 'simplification'))
     else:
@@ -2284,6 +2369,22 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             del fitted
         except (RuntimeError, MemoryError) as exc:
             detail.update(accepted=False, reason='detail_check_failed', error=str(exc))
+    final_measurement = None
+    if guarded is not None:
+        baseline, base_info, final_measurement = guarded
+        if final is not baseline:
+            measured = measure_exterior(reference, final, mm, settings.quality_mm, report, 'after_reduction')
+            if measured is None:
+                final, report['after'] = baseline, base_info
+                _revert_adaptive_reduction(report, base_info, 'source_exterior_tolerance')
+                emit('По суммарному отклонению сохранена проверенная поверхность до упрощения.')
+            else:
+                final_measurement = measured
+        # An STL fallback must itself have passed the cumulative source check.
+        fallbacks.clear()
+        if array_output is None and final is not baseline:
+            fallbacks.append((baseline, base_info, 'adaptive_reduction'))
+        del baseline
     t = time.monotonic()
     if array_output is None:
         exported, final_info = _export_stl(final, tmp, mm, tracker, report, emit, fallbacks)
@@ -2301,7 +2402,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         report['final_roundtrips'] = 0  # STL round-trips only.
     report['after'] = final_info
     fallbacks.clear()
-    del repaired, final, shape_reference
+    del repaired, final, shape_reference, guarded
     if settings.collapse_coplanar and not skip_planar:
         del before_planar
     report['steps'].append({'name': stage, 'elapsed_seconds': time.monotonic()-t})
@@ -2311,9 +2412,14 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     map_tmp = folder/'deviation.npz' if array_output is None else None
     t = time.monotonic()
     try:
-        report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
-            map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
-            allow_local=not settings.strict_tolerance)
+        if final_measurement is not None and array_output is not None:
+            report['source_deviation'] = final_measurement
+        else:
+            report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
+                map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
+                allow_local=not settings.strict_tolerance and final_measurement is None)
+            if final_measurement is not None and report['source_deviation']['vertices_over_quality']:
+                raise RuntimeError('После записи STL превышен допуск исходной поверхности.')
     except (RuntimeError, MemoryError) as exc:
         if array_output is None:
             raise  # CLI explicitly requested a sidecar together with the STL.

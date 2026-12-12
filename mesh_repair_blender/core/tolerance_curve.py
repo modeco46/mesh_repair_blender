@@ -125,6 +125,9 @@ def priced_advice(hint, q, *, preflight=None, grid=None):
     """Keep the <100x cost target separate from any step supported by measured geometry."""
     result = dict(hint)
     result.pop("prepared_grid", None)
+    # These values describe only the last attempted repair, never a later selection.
+    result.pop("tested_surface_mm", None)
+    result.pop("preflight_faces", None)
     area = None
     if preflight and grid:
         area = preflight["estimated_surface_faces"] * 0.5 * q**2

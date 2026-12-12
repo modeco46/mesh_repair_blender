@@ -93,6 +93,16 @@ def main():
             runtime.voxel_retry_available = True
             assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"} and not runtime.voxel_retry_available
             settings.quality_mm = .02
+            hint.update(preflight_faces=3_400_000_000, tested_surface_mm=.024)
+            runtime.voxel_retry_available = True
+            events.clear()
+            addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
+            labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
+            assert "≈ 3,40 млрд" in labels and "0,024 мм" in labels
+            assert abs(settings.quality_mm-.02) < 1e-7
+            assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"} and not runtime.voxel_retry_available
+            assert abs(settings.quality_mm-.024) < 1e-7 and not runtime.busy
+            settings.quality_mm = .02
             source.data.vertices[0].co.x += .125
             source.data.update()
             context.view_layer.update()

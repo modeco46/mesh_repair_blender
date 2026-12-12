@@ -15,6 +15,14 @@ from .compute import Projector, component_ids, cpu_count
 SURFACE_SEED_SCALE = .475
 
 
+def collision_hotspots(candidate, collisions):
+    """Use coordinates from the actual rejected snapshot. Face IDs change on pack."""
+    if not 0 < collisions.count() <= 64:
+        return []
+    points = {tuple(candidate.points[v]) for face in collisions for v in candidate.topology.getTriVerts(face)}
+    return sorted(points)
+
+
 def deviation_hotspots(reference, candidate, mm, tolerance, acceleration=None):
     """Locate isolated deviations in both directions without copying a dense mesh."""
     from .local_tolerance import projected_excesses

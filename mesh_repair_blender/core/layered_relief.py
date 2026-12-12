@@ -174,7 +174,7 @@ def close_layer(part, ring, support, tolerance, mm):
     return candidate, patch, 'join_to_supported_back', {'back_inset_mm': inset, 'overlap_mm': displacement}
 
 
-def check_exposed_join(triangles, source, tolerance, acceleration, mm):
+def check_exposed_join(triangles, source, tolerance, acceleration, mm, *, progress=lambda _: None):
     from meshlib import mrmeshnumpy as mn
     from .reduction import verify_surface_bound
     if not len(triangles):
@@ -185,6 +185,6 @@ def check_exposed_join(triangles, source, tolerance, acceleration, mm):
     if patch.topology.numValidFaces() != len(triangles):
         raise ValueError('Не удалось проверить все наружные части вспомогательной заплатки.')
     proof = verify_surface_bound(patch, mm.Mesh(source), tolerance, acceleration=acceleration,
-                                 max_checks=150_000, one_way=True)
+                                 max_checks=150_000, one_way=True, progress=progress)
     proof.update(reference='original_surface_before_capping', exposed_triangles=len(triangles))
     return proof

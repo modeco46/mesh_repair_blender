@@ -315,6 +315,8 @@ def check_single_shell(addon):
         assert paused['voxel_estimate']['estimated_seconds'] > 0 and 'ячеек' not in runtime.message
         hint = paused['tolerance_advice']
         assert addon._current_advice(bpy.context) == hint and hint['current']['voxel_ratio'] > 0
+        assert hint['preflight_faces'] == paused['voxel_preflight']['estimated_surface_faces']
+        assert 'tested_surface_mm' not in hint
         assert hint['origin'] == 'voxel_preflight' and not bpy.ops.mesh_repair.apply_tolerance.poll()
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
         runtime, resumed = finish(addon, addon._ACTIVE)
@@ -419,7 +421,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.8.1" and report["engine_revision"] == "blender-1.8.1"
+    assert report["blender_addon_version"] == "1.9.0" and report["engine_revision"] == "blender-1.9.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

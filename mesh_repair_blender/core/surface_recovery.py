@@ -219,6 +219,30 @@ def check_occupancy(closed, result, mm, q, audit, deadline=math.inf):
     return True
 
 
+def _verify_caps(triangles, source, result, mm, q, accel, deadline):
+    """The exact solver's provenance also includes sheets lost during seam cleanup.
+
+    A cap sample without source support is allowed only strictly inside the
+    retained solid. Near-boundary samples cannot use this exception.
+    """
+    projector = Projector(source, mm, accel)
+    options = mm.SignedDistanceToMeshOptions()
+    options.signMode = mm.SignDetectionMode.WindingRule
+    solid = mm.MeshPart(result)
+    buried = 0
+    for i in range(0, len(triangles), 16384):
+        check_deadline(deadline)
+        pts = _samples(triangles[i:i+16384], vertices=True)
+        unsupported = pts[_distances(pts, source, projector, mm, q) > q]
+        for point in unsupported:
+            check_deadline(deadline)
+            d = mm.signedDistanceToMesh(solid, mm.Vector3f(*point), options)
+            if d is None or not math.isfinite(d) or d >= -q:
+                raise ValueError('Временная заплатка вышла на неподтверждённый участок поверхности.')
+            buried += 1
+    return buried
+
+
 def _cut_contacts(mesh, mm, hits, expand, movement):
     trial = mm.Mesh(mesh)
     if movement:
@@ -295,16 +319,8 @@ def recover(source, mm, settings, tracker, report, folder):
             tracker.update(36, 'Выделение наружной поверхности')
             exact, exposed = su._arrangement(closed, 'union', mm, folder, deadline, trace_faces=patch)
         check_deadline(deadline)
-        if exposed is not None and len(exposed):
-            projector = Projector(source, mm, accel)
-            for i in range(0, len(exposed), 16384):
-                check_deadline(deadline)
-                errors = _face_errors(exposed[i:i+16384], source, projector, mm, q, vertices=True)
-                if errors.max() > q:
-                    raise ValueError('Временная заплатка вышла на неподтверждённый участок поверхности.')
-            del projector
         raw = _solid_components(exact, mm, settings)
-        del exact, exposed
+        del exact
         volume = audit['union_volume_mm3'] = raw.volume()
         slack = raw.area()*q
         check_deadline(deadline)
@@ -314,6 +330,9 @@ def recover(source, mm, settings, tracker, report, folder):
         if not valid(after) or abs(after['signed_volume_mm3']-volume) > slack:
             raise ValueError('Не удалось сохранить замкнутость и объём при исправлении стыков.')
         tracker.update(60, 'Проверка формы и объёма по исходнику')
+        if exposed is not None and len(exposed):
+            audit['buried_cap_samples'] = _verify_caps(exposed, source, candidate, mm, q, accel, deadline)
+        del raw, exposed
         if not check_surface(source, candidate, mm, q, accel, audit.setdefault('surface', {}), deadline):
             raise ValueError('Отклонение поверхности на стыках превышает допуск.')
         if not check_occupancy(closed, candidate, mm, q, audit.setdefault('occupancy', {}), deadline):

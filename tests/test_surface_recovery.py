@@ -71,6 +71,18 @@ def test_intersecting_exterior_cap_is_not_a_valid_seam(tmp_path):
     assert 'заплатка' in audit['reason']
 
 
+def test_unmatched_cap_samples_must_be_strictly_inside_the_retained_solid():
+    source = open_end()
+    retained = box((-1, 0, 0), (2, 1, 1))
+    triangle = np.array([[[0, .3, .3], [0, .6, .3], [0, .6, .6]]], dtype=np.float32)
+    args = source, retained, mm, .002, {'cuda_disabled': True}, float('inf')
+    assert sr._verify_caps(triangle, *args) == 7
+    for x in (.999, 1., 1.25):
+        triangle[:, :, 0] = x
+        with pytest.raises(ValueError, match='заплатка'):
+            sr._verify_caps(triangle, *args)
+
+
 def test_exhausted_budget_leaves_input_and_fallback_intact(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise TimeoutError('solver timeout')

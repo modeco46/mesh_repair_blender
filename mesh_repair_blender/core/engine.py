@@ -424,6 +424,9 @@ def _grid_dimensions(extent, step):
 
 
 def _surface_rejection(report):
+    recovery = report.get('surface_recovery', {})
+    if recovery.get('reason'):
+        return ' '.join(recovery['reason'].split())[:160]
     if report.get('relief_backing', {}).get('reason'):
         return 'Основание рельефа не принято. ' + ' '.join(report['relief_backing']['reason'].split())[-160:]
     local = report.get('local_repair', {})
@@ -1571,9 +1574,19 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                      last.get('reason') == 'sample_exceeds_tolerance')):
                 with retry(report, 'protect_features') as (trial, stop):
                     if trial is not None:
-                        hotspots = (rd.collision_hotspots(rejected, hits) if hits.count() else
-                                    rd.deviation_hotspots(exported, rejected, mm, settings.quality_mm,
-                                                          report.get('acceleration')))
+                        # A trial can both intersect and exceed the distance
+                        # budget. Protect both defects in the same QEM retry.
+                        hotspots = rd.collision_hotspots(rejected, hits) if hits.count() else []
+                        outliers = rd.deviation_hotspots(exported, rejected, mm, settings.quality_mm,
+                                                         report.get('acceleration'))
+                        if hotspots and outliers:
+                            from .surface_recovery import face_hotspots
+                            extra = face_hotspots(exported, rejected, mm, settings.quality_mm,
+                                                  report.get('acceleration'), stop)
+                            trial.update(collision_points=len(hotspots), vertex_outliers=len(outliers),
+                                         face_outliers=len(extra))
+                            hotspots.extend(extra)
+                        hotspots.extend(outliers)
                         trial.update(points=len(hotspots), cause=last['reason'])
                         if hotspots and time.monotonic() + last['elapsed_seconds'] < stop:
                             candidate, info, item = propose(last['error_scale'], 'protected_surface')
@@ -1936,7 +1949,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.2',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.3',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2144,8 +2157,6 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             backing_reference = mesh
             report['after_rim_capping'] = info
             report['warnings'].append('Оставшиеся контуры закрыты заплатками. Проверьте форму задней стороны.')
-    if not info['closed'] and hole_report['holes_after']:
-        report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
     t = time.monotonic()
     if repaired is not None and backing_reference is None:
         report['algorithm'] = 'local_cut_and_fill'
@@ -2197,7 +2208,17 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 repaired, after = local_repair(mesh, info, mm, settings, tracker, report, emit, finish_residual=True)
                 if repaired is not None:
                     report['algorithm'] = 'local_cut_and_fill'
+    if (repaired is None and not info['closed'] and not unsafe_join and backing_reference is None
+            and not settings.strict_tolerance and not settings.request_voxel_fallback
+            and settings.union_max_seconds > 0):
+        from .surface_recovery import recover
+        repaired, after = recover(reference, mm, settings, tracker, report, folder)
+        tracker.checkpoint({'surface_recovery': clean_json(report['surface_recovery'])})
+        if repaired is not None and dense_input:
+            report['dense_routing'].update(needs_voxels=False, surface_route=report['algorithm'])
     if repaired is None:
+        if not info['closed'] and hole_report['holes_after']:
+            report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
         if surface_only:
             raise SurfaceUnavailable(_surface_rejection(report))
         center = mesh.computeBoundingBox().center()
@@ -2234,6 +2255,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         reason = 'Задние контуры рельефа закрыты по исходным границам. Поверхность прошла проверку.'
     elif report['algorithm'] == 'local_cut_and_fill':
         reason = 'Самопересечения устранены локально методом CutAndFill, без вокселизации модели.'
+    elif report.get('surface_recovery', {}).get('accepted'):
+        reason = 'Стыки восстановлены по исходным оболочкам. Форма и объём проверены после объединения.'
     elif report['algorithm'] == 'surface_solid_union':
         reason = 'Повреждённые оболочки обработаны поверхностным решателем. Объединение проверено по исходной форме.'
     elif report['algorithm'] == 'grouped_solid_union':
@@ -2338,7 +2361,15 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if report['algorithm'] == 'surface_solid_union' and final is not repaired:
         from .surface_union import surface_fidelity
         union_source = backing_reference if backing_reference is not None else reference
-        fidelity = surface_fidelity(union_source, final, mm, settings.quality_mm, report['acceleration'])
+        if report['surface_union'].get('method') == 'verified_seams':
+            from .surface_recovery import check_surface
+            fidelity = {}
+            try:
+                check_surface(union_source, final, mm, settings.quality_mm, report['acceleration'], fidelity)
+            except (ValueError, RuntimeError, MemoryError) as exc:
+                fidelity.update(accepted=False, reason=str(exc))
+        else:
+            fidelity = surface_fidelity(union_source, final, mm, settings.quality_mm, report['acceleration'])
         report['surface_union']['after_reduction'] = fidelity
         if not fidelity['accepted']:
             final, report['after'] = repaired, after

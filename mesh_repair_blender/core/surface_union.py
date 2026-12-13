@@ -294,7 +294,13 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             stable, item['after_stl'] = _stl_connectivity(candidate, path, mm, info, shell_sizes)
             if not stable:
                 raise ValueError('Связность при повторном чтении STL различается.')
-            check = item['fidelity'] = surface_fidelity(source, candidate, mm, settings.quality_mm, report['acceleration'])
+            if report['surface_union'].get('method') == 'verified_seams':
+                from .surface_recovery import check_surface
+                check = item['fidelity'] = {}
+                check_surface(source, candidate, mm, settings.quality_mm, report['acceleration'], check)
+            else:
+                check = item['fidelity'] = surface_fidelity(source, candidate, mm, settings.quality_mm,
+                                                           report['acceleration'])
             if not check['accepted']:
                 raise ValueError('Наружная поверхность вышла за допуск.')
         item['accepted'] = True
@@ -356,8 +362,8 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
     return mesh, info
 
 
-def _condition_operand(part, mm, q, *, region=None, scale=1., limit=.5, audit=None):
-    from .engine import same_closed_surface_topology, topology_info
+def decimate_endpoints(part, mm, q, *, region=None, scale=1.):
+    """Produce a trial only. Callers verify it against their own reference."""
     candidate = mm.Mesh(part)
     params = mm.DecimateSettings()
     if region is not None:
@@ -367,6 +373,12 @@ def _condition_operand(part, mm, q, *, region=None, scale=1., limit=.5, audit=No
     params.angleWeightedDistToPlane, params.stabilizer, params.maxAngleChange = True, 1e-6, -1
     mm.decimateMesh(candidate, params)
     candidate.pack()
+    return candidate
+
+
+def _condition_operand(part, mm, q, *, region=None, scale=1., limit=.5, audit=None):
+    from .engine import same_closed_surface_topology, topology_info
+    candidate = decimate_endpoints(part, mm, q, region=region, scale=scale)
     after = topology_info(candidate, mm)
     measured = math.sqrt(mm.findMaxDistanceSq(mm.MeshPart(part), mm.MeshPart(candidate)))
     compatible = (after['closed'] and after['topology_valid'] and

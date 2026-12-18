@@ -68,9 +68,26 @@ def prepare_reduction(mesh, mm, *, components=None):
     return {'candidate': candidate, 'protected': protected, 'protected_count': protected_count}
 
 
+def _protect_contacts(part, points, frozen, mm, q):
+    """Protect both sides of a thin contact, even across separate vertex fans."""
+    nearby = set()
+
+    def take(hit, ball):
+        nearby.add(int(hit.proj.face))
+        return mm.Processing.Continue if len(nearby) <= 8192 else mm.Processing.Stop
+
+    for point in points:
+        mm.findTrisInBall(part, mm.Ball3f(mm.Vector3f(*point), (3*q)**2), take)
+        if len(nearby) > 8192:
+            return False
+    for face in nearby:
+        frozen.autoResizeSet(mm.FaceId(face))
+    return True
+
+
 def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve_planar_corners=False,
                       checkpoint=None, prepared=None, endpoint_only=False, single_pass=False, frozen_points=None,
-                      target_faces=None):
+                      target_faces=None, protect_contacts=False):
     from meshlib import mrmeshnumpy as mn
     prepared = prepare_reduction(mesh, mm) if prepared is None else prepared
     if prepared['candidate'] is None:
@@ -112,7 +129,8 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
             for point in frozen_points:
                 hit = mm.findProjection(mm.Vector3f(*point), part)
                 frozen.autoResizeSet(hit.proj.face)
-            mm.expand(candidate.topology, frozen, 2)
+            both = protect_contacts and _protect_contacts(part, frozen_points, frozen, mm, settings.quality_mm)
+            mm.expand(candidate.topology, frozen, 5 if both else 2)
             editable = candidate.topology.getValidFaces()-frozen
             params.region = editable
             params.bdVerts |= mm.getIncidentVerts(candidate.topology, frozen)

@@ -441,6 +441,15 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
                                                                       audit=operand['conditioning'])
     operand.setdefault('attempts', [])
     first = operand.get('conditioning') if not restore else None
+    if multiple and first and part is not original and first['triangles'] < operand['triangles']:
+        # Endpoint collapses can already remove the folded patch. A closed,
+        # oriented operand without crossings needs no separate exact union.
+        from .engine import diagnostics, valid
+        info = diagnostics(part, mm)
+        if valid(info) and info['components'] == 1:
+            operand['early_conditioning'] = True
+            operand['attempts'].append({'operation': 'checked_conditioning', 'accepted': True})
+            return part, info
     # A useful reduction narrowly failed the internal half-step test. Try
     # another preparation before paying for an unconditioned arrangement.
     early = first is not None and .5*settings.quality_mm < first['distance_mm'] <= .75*settings.quality_mm
@@ -566,7 +575,7 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
     return None, None
 
 
-def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None):
+def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, *, supported_rims=False):
     from .engine import DENSE_MESH_FACES, clean_json, valid
     started = time.monotonic()
     seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
@@ -596,6 +605,8 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             if not restore or len(parts) != len(regions):
                 continue
         if route == 'exterior_arrangement':
+            if supported_rims:
+                break  # The caller tracks exposed cap faces in the full arrangement.
             parts.clear()
         after = None
         attempt = {'method': route, 'accepted': False}
@@ -659,8 +670,28 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 tracker.update(40, 'Построение точной наружной поверхности')
                 candidate = _exact(mesh, 'exterior', mm, folder, deadline)
             raw_hull = candidate if route == 'exterior_arrangement' and overlap is not None else None
+            compare_source = supported_rims or report.get('orientation', {}).get('method') == 'shared_sheets'
+            original = source if source is not None and compare_source else mesh
+            repaired_seams = False
             if after is None:
-                candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
+                try:
+                    candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
+                except ValueError as exc:
+                    if (single or route == 'exterior_arrangement' or settings.strict_tolerance or
+                            not candidate.topology.isClosed() or not candidate.topology.checkValidity()):
+                        raise
+                    # Preserve all successful operand repairs. Retry just the
+                    # rounded contacts of the combined surface before a new hull.
+                    from .surface_recovery import recover_union
+                    seam = attempt['seams'] = {'initial_error': str(exc)}
+                    candidate, after = recover_union(original, mesh, candidate, mm, settings, tracker,
+                                                       report, deadline, seam)
+                    repaired_seams = True
+            if supported_rims and not repaired_seams:
+                from .surface_recovery import recover_union
+                candidate, after = recover_union(original, mesh, candidate, mm, settings, tracker,
+                                                  report, deadline, attempt.setdefault('seams', {}), checked=after)
+                repaired_seams = True
             verified_overlap = False
             slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
             if raw_hull is not None and after['signed_volume_mm3'] < volumes[0]-slack:
@@ -680,8 +711,28 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                         and after['components'] == 1 and after['signed_volume_mm3'] < volumes[0]-slack):
                     overlap = candidate, after
                 raise ValueError('Объём объединения вышел за границы объёмов операндов.')
-            original = source if source is not None and report.get('orientation', {}).get('method') == 'shared_sheets' else mesh
-            check = attempt['fidelity'] = surface_fidelity(original, candidate, mm, settings.quality_mm, item['acceleration'])
+            check = attempt['fidelity'] = (attempt['seams']['surface']['vertices'] if repaired_seams else
+                                            surface_fidelity(original, candidate, mm, settings.quality_mm, item['acceleration']))
+            # Keep the ordinary fast acceptance path. For an isolated miss
+            # reuse the closed candidate instead of redoing a whole assembly.
+            if (not check['accepted'] and valid(after) and not settings.strict_tolerance
+                    and not compare_source and not verified_overlap
+                    and max(check['result_to_operands_mm'], check['exterior_to_result_mm']) <= 2*settings.quality_mm
+                    and check['exterior_over_tolerance'] <= 64
+                    and not (route == 'repair_operands' and any(op.get('early_conditioning') for op in item['operands']))):
+                from .surface_recovery import recover_union
+                seam = attempt['seams'] = {'before': check}
+                try:
+                    fitted, fitted_info = recover_union(original, mesh, candidate, mm, settings, tracker,
+                                                         report, deadline, seam, checked=after)
+                    if not max(volumes)-slack <= fitted_info['signed_volume_mm3'] <= sum(volumes)+slack:
+                        raise ValueError('Правка стыков изменила объём сборки.')
+                except (RuntimeError, ValueError, MemoryError, TimeoutError) as exc:
+                    seam.update(accepted=False, reason=str(exc))
+                else:
+                    candidate, after = fitted, fitted_info
+                    check = attempt['fidelity'] = seam['surface']['vertices']
+                    repaired_seams = True
             if not check['accepted'] or not valid(after):
                 if valid(after) and source is not None:
                     _test_larger_step(source, candidate, check, mm, settings, report, deadline)
@@ -694,6 +745,8 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     raise ValueError('Суммарное отклонение от исходника превысило допуск.')
                 item['source_deviation'] = measured
             item.update(accepted=True, method=route, elapsed_seconds=time.monotonic()-started)
+            if repaired_seams:
+                item['method'] = 'verified_seams'
             if adaptive:
                 item['adaptive_conditioning'] = True
             if verified_overlap:

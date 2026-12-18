@@ -16,6 +16,7 @@ from .compute import Projector, component_ids
 from .deviation import inside_flags
 from .orientation import orient_closed_components
 from .reduction import projection_arrays
+from .surface_fit import MAX_SAMPLES, verify_and_fit, vertex_outliers
 
 
 def _distances(points, target, projector, mm, q, exterior=False):
@@ -153,24 +154,44 @@ def _solid_components(mesh, mm, settings):
     return mesh.cloneRegion(keep)
 
 
-def _sample_surface(source, target, mm, q, acceleration, exterior, deadline):
+def _sample_surface(source, target, mm, q, acceleration, exterior, deadline, defects=None):
     from meshlib import mrmeshnumpy as mn
     if source.topology.faceSize() != source.topology.numValidFaces():
         source = mm.Mesh(source)
         source.pack()
     v, f = mn.getNumpyVerts(source), mn.getNumpyFaces(source.topology)
     projector = Projector(target, mm, acceleration)
+    # Interior edges occur twice with opposite directions. Boundary faces
+    # retain all three samples, including the unpaired edges of open inputs.
+    boundary = None
+    if not source.topology.isClosed():
+        boundary = np.zeros(len(f), dtype=bool)
+        bd = np.asarray(mn.getNumpyBitSet(source.topology.findBdFaces()), dtype=bool)
+        boundary[:min(len(f), len(bd))] = bd[:len(f)]
     maximum = 0.
     for start in range(0, len(f), 32768):
         check_deadline(deadline)
-        err = _face_errors(v[f[start:start+32768]], target, projector, mm, q, exterior=exterior)
+        block = f[start:start+32768]
+        prev = np.roll(block, 1, axis=1)
+        edges = block < prev
+        if boundary is not None:
+            edges[boundary[start:start+len(block)]] = True
+        points = np.vstack((v[block].mean(axis=1), (v[block[edges]]+v[prev[edges]])*.5))
+        err = _distances(points, target, projector, mm, q, exterior)
         maximum = max(maximum, float(err.max()))
         if maximum > q:
-            break
+            if defects is None or maximum > 2*q:
+                break
+            bad = points[err > q]
+            if len(bad) > MAX_SAMPLES:
+                bad = np.unique(bad, axis=0)
+            defects.update(map(tuple, bad[:MAX_SAMPLES+1]))
+            if len(defects) > MAX_SAMPLES:
+                break
     return maximum
 
 
-def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.inf):
+def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.inf, *, defects=None):
     """Check both directions at vertices, edge midpoints and face centers."""
     audit['accepted'] = False
     check_deadline(deadline)
@@ -178,11 +199,19 @@ def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.i
     source = mm.Mesh(source)
     measured = audit['vertices'] = su.surface_fidelity(source, candidate, mm, q, acceleration)
     if not measured['accepted']:
+        if defects is not None:
+            if measured['result_to_operands_mm'] > q:
+                vertex_outliers(candidate, source, mm, q, acceleration, deadline, defects, False)
+            elif measured['exterior_over_tolerance']:
+                vertex_outliers(source, candidate, mm, q, acceleration, deadline, defects, True)
         return False
     for name, first, second, exterior in [('result_to_input_mm', candidate, source, False),
                                            ('exterior_to_result_mm', source, candidate, True)]:
-        audit[name] = _sample_surface(first, second, mm, q, acceleration, exterior, deadline)
+        bad = set() if defects is not None else None
+        audit[name] = _sample_surface(first, second, mm, q, acceleration, exterior, deadline, bad)
         if not audit[name] <= q:
+            if defects is not None and audit[name] <= 2*q and len(bad) <= MAX_SAMPLES:
+                defects.extend((p, exterior) for p in sorted(bad))
             return False
     audit['accepted'] = True
     return True
@@ -298,6 +327,40 @@ def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit):
     return trial, info
 
 
+def recover_union(source, operands, raw, mm, settings, tracker, report, deadline, audit, *, checked=None):
+    """Reuse an assembled Boolean whose float32 seam cleanup failed."""
+    from .engine import valid
+    check_deadline(deadline)
+    q, accel = settings.quality_mm, report['acceleration']
+    if checked is None:
+        raw = _solid_components(raw, mm, settings)
+        tracker.update(50, 'Восстановление стыков объединённых тел')
+        result, after = _resolve_seams(raw, mm, settings, tracker, report, deadline, audit)
+    else:
+        result, after = raw, checked
+    if not valid(after):
+        raise ValueError('На стыках объединённых тел остались пересечения.')
+    tracker.update(60, 'Проверка формы объединения')
+    result, after = verify_and_fit(source, result, after, mm, q, accel, tracker, deadline, audit)
+    if abs(raw.volume()-after['signed_volume_mm3']) > q*raw.area():
+        raise ValueError('Правка стыков изменила объём.')
+    if not check_occupancy(operands, result, mm, q, audit.setdefault('occupancy', {}), deadline):
+        raise ValueError('Объединение изменило внутренний объём.')
+    check_deadline(deadline)
+    audit.update(accepted=True, after=after)
+    return result, after
+
+
+def _small_rims(closed, patch, q):
+    """Every point of a small cap is within q of an original rim vertex."""
+    from meshlib import mrmeshnumpy as mn
+    if not 0 < patch.count() <= 2048:
+        return False
+    ids = np.fromiter(map(int, patch), dtype=np.int32, count=patch.count())
+    tri = mn.getNumpyVerts(closed)[mn.getNumpyFaces(closed.topology)[ids]]
+    return bool((np.linalg.norm(tri-np.roll(tri, 1, axis=1), axis=2) <= q).all())
+
+
 def recover(source, mm, settings, tracker, report, folder):
     """Last surface attempt, retaining the unaltered input and the voxel route on any failure."""
     from .engine import valid
@@ -310,9 +373,23 @@ def recover(source, mm, settings, tracker, report, folder):
         tracker.update(32, 'Восстановление связности исходных оболочек')
         closed, patch = temporary_closure(source, mm, settings, audit, accel)
         check_deadline(deadline)
+        components = mm.MeshComponents.getNumComponents(mm.MeshPart(closed))
+        if components > 1 and _small_rims(closed, patch, q):
+            # STL import can drop a duplicate and leave a tiny slit in one
+            # operand. Restore the ordinary per-body route, keeping the
+            # untouched open input as the fidelity reference.
+            from .engine import topology_info
+            audit['small_rims'] = True
+            result, checked = su.repair_assembly(
+                closed, topology_info(closed, mm), mm, settings, tracker, report,
+                lambda _: None, folder, source, supported_rims=True)
+            if result is not None:
+                audit.update(accepted=True, after=checked)
+                return result, checked
+            check_deadline(deadline)
         # A lone, non-intersecting shell needs no arrangement. Unsupported
         # exterior caps on it are rejected by the same distance checks below.
-        if (mm.MeshComponents.getNumComponents(mm.MeshPart(closed)) == 1 and
+        if (components == 1 and
                 not mm.findSelfCollidingTriangles(mm.MeshPart(closed), outCollidingPairs=None)):
             exact, exposed = closed, None
         else:
@@ -329,12 +406,21 @@ def recover(source, mm, settings, tracker, report, folder):
         audit['after'] = after
         if not valid(after) or abs(after['signed_volume_mm3']-volume) > slack:
             raise ValueError('Не удалось сохранить замкнутость и объём при исправлении стыков.')
+        # Allow a bounded window for local corrections on slower CPUs, but
+        # only if the exact solver and seam repair completed within budget.
+        check_deadline(deadline)
+        deadline = min(start+settings.union_max_seconds, max(deadline, time.monotonic()+20.))
         tracker.update(60, 'Проверка формы и объёма по исходнику')
         if exposed is not None and len(exposed):
             audit['buried_cap_samples'] = _verify_caps(exposed, source, candidate, mm, q, accel, deadline)
-        del raw, exposed
-        if not check_surface(source, candidate, mm, q, accel, audit.setdefault('surface', {}), deadline):
-            raise ValueError('Отклонение поверхности на стыках превышает допуск.')
+        del raw
+        candidate, after = verify_and_fit(source, candidate, after, mm, q, accel, tracker, deadline, audit)
+        audit['after'] = after
+        if abs(after['signed_volume_mm3']-volume) > slack:
+            raise ValueError('Локальная правка изменила объём.')
+        if exposed is not None and len(exposed) and ('local_fit' in audit or 'removed_fins' in audit):
+            audit['buried_cap_samples'] = _verify_caps(exposed, source, candidate, mm, q, accel, deadline)
+        del exposed
         if not check_occupancy(closed, candidate, mm, q, audit.setdefault('occupancy', {}), deadline):
             raise ValueError('Объединение изменило внутренний объём.')
         check_deadline(deadline)

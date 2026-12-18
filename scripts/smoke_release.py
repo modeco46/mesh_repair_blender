@@ -4,11 +4,30 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
+
+
+def check_cuda_architectures(library: Path) -> None:
+    """Check for native Pascal code in every CUDA fat binary of the pinned Windows SDK."""
+    data = library.read_bytes()
+    groups = []
+    for header in re.finditer(bytes.fromhex("50ed55ba"), data):
+        version, offset, size = struct.unpack_from("<HHQ", data, header.start()+4)
+        if version != 1 or offset != 16:
+            continue
+        start = header.start()+offset
+        group = data[start:start+size]
+        # ELF e_machine == EM_CUDA, low byte of e_flags == SM version.
+        targets = {group[m.start()+48] for m in re.finditer(b"\x7fELF\x02\x01", group)
+                   if m.start()+52 <= len(group) and group[m.start()+18:m.start()+20] == b"\xbe\x00"}
+        groups.append(targets)
+    assert groups and all(61 in group for group in groups), f"Missing sm_61 in {groups}"
+    print("CUDA_BINARY_OK", len(groups), sorted(set.intersection(*groups)))
 
 
 def write_cube(source: Path) -> None:
@@ -38,6 +57,7 @@ def main() -> None:
         with zipfile.ZipFile(args.archive) as archive:
             archive.extractall(root)
         package = root / "mesh_repair_blender"
+        check_cuda_architectures(next(package.rglob("MRCuda*.dll")))
         worker = package / "worker.py"
         source = root / "source.stl"
         write_cube(source)

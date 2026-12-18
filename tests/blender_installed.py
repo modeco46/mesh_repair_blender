@@ -424,7 +424,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.3" and report["engine_revision"] == "blender-1.9.3"
+    assert report["blender_addon_version"] == "1.9.4" and report["engine_revision"] == "blender-1.9.4"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

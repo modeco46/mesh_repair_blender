@@ -24,27 +24,48 @@ def cpu_count():
         return max(1, os.cpu_count() or 1)
 
 
+def _probe_projection(cuda):
+    """Launch a real kernel and compare known squared distances, once per worker."""
+    from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
+    cube = mm.makeCube(mm.Vector3f.diagonal(1.), mm.Vector3f(0., 0., 0.))
+    projector = cuda.PointsToMeshProjector()
+    projector.updateMeshData(cube)
+    queries = np.array([[-.25, .3, .4], [.5, .6, 2.], [1., .2, .7]], dtype=np.float32)
+    out = mm.std_vector_MeshProjectionResult()
+    projector.findProjections(out, mn.fromNumpyArray(queries), None, None, float(np.finfo(np.float32).max), 0)
+    if len(out) != 3 or not all(p.proj.face.valid() for p in out) or not np.allclose(
+            [p.distSq for p in out], [.0625, 1., 0.], rtol=1e-5, atol=1e-7):
+        raise RuntimeError('Некорректные расстояния в пробе CUDA.')
+
+
 @lru_cache(maxsize=1)
-def cuda_module():
+def _cuda_status():
+    details = {}
     try:
         from meshlib import mrcudapy as cuda
         info = cuda.getDeviceInfo()
-        if info.fitForComputations():
-            return cuda
-    except Exception:
-        pass
-    return None
+        details.update(gpu_name=str(info.name), gpu_memory_bytes=int(info.totalGlobalMem),
+                       compute_capability=f'{info.computeMajor}.{info.computeMinor}',
+                       cuda_driver_version=int(info.driverVersion), cuda_runtime_version=int(info.runtimeVersion))
+        if not info.fitForComputations():
+            return None, dict(details, cuda_probe='unsupported_driver_or_device')
+        _probe_projection(cuda)
+        return cuda, dict(details, cuda_probe='projection_passed')
+    except Exception as exc:
+        return None, dict(details, cuda_probe='unavailable', cuda_error=str(exc)[:256])
+
+
+def cuda_module():
+    return _cuda_status()[0]
 
 
 def capabilities(disable_cuda=False):
     result = {'cpu_threads': cpu_count(), 'cuda_available': False,
               'topology_backend': 'cpu_native_parallel', 'decimation_backend': 'cpu_native_parallel'}
     result['cuda_disabled'] = disable_cuda
-    cuda = None if disable_cuda else cuda_module()
-    if cuda is not None:
-        info = cuda.getDeviceInfo()
-        result.update(cuda_available=True, gpu_name=info.name,
-                      gpu_memory_bytes=int(info.totalGlobalMem))
+    if not disable_cuda:
+        cuda, details = _cuda_status()
+        result.update(details, cuda_available=cuda is not None)
     return result
 
 
@@ -54,13 +75,13 @@ class Projector:
         self.mesh, self.mm, self.report, self.emit = mesh, mm, report, emit
         self.native = None
         self.gpu = False
-        cuda = None if report and report.get('cuda_disabled') else cuda_module()
+        self._gpu_reported = False
+        cuda = None if report and (report.get('cuda_disabled') or report.get('projection_fallback')) else cuda_module()
         if cuda is not None:
             try:
                 self.native = cuda.PointsToMeshProjector()
                 self.native.updateMeshData(mesh)
                 self.gpu = True
-                self._record('cuda')
             except (RuntimeError, MemoryError, TypeError, AttributeError) as exc:
                 self._cpu(str(exc))
         else:
@@ -80,12 +101,27 @@ class Projector:
         self.native = self.mm.PointsToMeshProjector()
         self.native.updateMeshData(self.mesh)
         if reason:
-            self.emit('CUDA-проекции недоступны; продолжаю на CPU: ' + reason)
+            if self.report is not None:
+                self.report['projection_fallback'] = reason[:256]
+            self.emit('Проекции CUDA недоступны. Продолжаю на CPU. ' + reason)
         self._record('cpu_native_parallel')
 
     def findProjections(self, *args):
         try:
             self.native.findProjections(*args)
+            if self.gpu:
+                if len(args[0]) != len(args[1]):
+                    raise RuntimeError('CUDA вернула неполный набор проекций.')
+                if len(args) >= 5 and args[4] >= np.finfo(np.float32).max:
+                    from .reduction import projection_arrays
+                    faces, squared = projection_arrays(args[0], self.mm)
+                    invalid = (faces < 0).any() or (squared < 0).any() or not np.isfinite(squared).all()
+                    del faces, squared
+                    if invalid:
+                        raise RuntimeError('CUDA вернула некорректные проекции.')
+                if not self._gpu_reported:
+                    self._record('cuda')
+                    self._gpu_reported = True
         except (RuntimeError, MemoryError, TypeError) as exc:
             if not self.gpu:
                 raise

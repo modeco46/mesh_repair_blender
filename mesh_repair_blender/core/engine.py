@@ -1324,7 +1324,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                    {'sparse_openvdb_winding', 'closed_openvdb_level_set'})
     guarded = report.get('adaptive_repair', {}).get('before_reduction', {}).get('accepted', False)
 
-    def propose(factor, phase, base=None):
+    def propose(factor, phase, base=None, *, protect_contacts=False):
         nonlocal shellwise, prepared
         working = exported if base is None else base
         item = {'attempt': len(summary['attempts'])+1, 'phase': phase, 'shellwise': shellwise,
@@ -1363,7 +1363,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             else:
                 geometry = {}
                 info = diagnostics(candidate, mm, callback, geometry=geometry)
-                if protectable and item['attempt'] == 2 and last_valid is None and best is None:
+                if (protectable and last_valid is None and best is None and
+                        (item['attempt'] == 2 or phase == 'protected_surface')):
                     failed_patch = (candidate, geometry['collisions'])
             if not valid(info) and mm.findDegenerateFaces(mm.MeshPart(candidate)).count():
                 cleanup_report = {'after': info, 'steps': [], 'warnings': []}
@@ -1446,6 +1447,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 options['endpoint_only'] = True
             if phase in {'protected_seed', 'protected_surface'}:
                 options.update(frozen_points=hotspots, single_pass=True)
+            if protect_contacts:
+                options['protect_contacts'] = True
             if phase in {'protected_seed', 'endpoint_retry', 'dense_seed', 'conservative_seed', 'compact_endpoints'}:
                 options['endpoint_only'] = True
             if not shellwise:
@@ -1589,7 +1592,21 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                         hotspots.extend(outliers)
                         trial.update(points=len(hotspots), cause=last['reason'])
                         if hotspots and time.monotonic() + last['elapsed_seconds'] < stop:
-                            candidate, info, item = propose(last['error_scale'], 'protected_surface')
+                            candidate, info, item = propose(last['error_scale'], 'protected_surface',
+                                                            protect_contacts=bool(hits.count()))
+                            # New collapses can create a second contact at the
+                            # edge of the locked region. Reuse all earlier locks.
+                            if (candidate is None and item.get('reason') == 'self_intersections'
+                                    and failed_patch and 0 < failed_patch[1].count() < hits.count() <= 64
+                                    and time.monotonic() + item['elapsed_seconds'] < stop):
+                                more = rd.collision_hotspots(*failed_patch)
+                                added = sorted(set(more)-set(map(tuple, hotspots)))
+                                if added:
+                                    hotspots.extend(added)
+                                    trial['extra_contacts'] = len(added)
+                                    candidate, info, item = propose(last['error_scale'], 'protected_surface',
+                                                                    protect_contacts=True)
+                            failed_patch = None
                             if candidate is not None and time.monotonic() < stop:
                                 best = candidate, info, item
                                 trial['accepted'] = True
@@ -1949,7 +1966,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.3',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.4',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2281,6 +2298,11 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         raise RuntimeError(f"Результат не прошёл проверку: дыр {after['boundary_loops']}; пересечений {after['self_intersecting_faces']}; "
                            f"объём {after['signed_volume_mm3']:.6g} мм³. "
                            'Оставшиеся дефекты не удалось безопасно исправить. Файл не сохранён.')
+    if (not settings.strict_tolerance and report['algorithm'] in
+            {'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'local_cut_and_fill'}
+            and report.get('surface_union', {}).get('method') != 'verified_seams'):
+        from .surface_fit import remove_fins
+        repaired, after = remove_fins(repaired, after, mm, settings.quality_mm, report)
     report['after'] = after
     # Retain valid native stages for a failed final STL round-trip, never disk copies.
     fallbacks = []

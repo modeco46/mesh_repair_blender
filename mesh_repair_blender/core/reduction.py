@@ -356,6 +356,59 @@ def vertex_displacement_bound(reference, candidate, tolerance):
             'reference': 'reconstructed_mesh_before_local_fix'}
 
 
+def verify_retriangulation_bound(reference, candidate, tolerance, mm, acceleration, deadline):
+    """Bound a local repair even when packing renumbered every vertex and face.
+
+    Match only triangles with exactly the same three positions. Bound each
+    remaining triangle against the entire opposite surface, in both directions.
+    A seam may collapse onto an unchanged neighbour and have no matching patch.
+    """
+    from meshlib import mrmeshnumpy as mn
+    from .adaptive import check_deadline
+
+    def progress(_):
+        check_deadline(deadline)
+        return True
+
+    keys, meshes = [], []
+    for mesh in (reference, candidate):
+        check_deadline(deadline)
+        if not 0 < mesh.topology.numValidFaces() <= 1_000_000:
+            return {'verified': False, 'reason': 'local_proof_mesh_limit'}
+        packed = mm.Mesh(mesh)
+        packed.pack()
+        meshes.append(packed)
+        xyz = mn.getNumpyVerts(packed)
+        if not np.isfinite(xyz).all():
+            return {'verified': False, 'reason': 'non_finite_coordinates'}
+        triangles = np.ascontiguousarray(xyz[mn.getNumpyFaces(packed.topology)])
+        triangles[triangles == 0] = 0.  # canonicalise signed zero
+        width = triangles.dtype.itemsize*3
+        vertices = triangles.view(f'V{width}').reshape(-1, 3)
+        vertices.sort(axis=1)
+        keys.append(vertices.view(f'V{width*3}').ravel())
+    checks = []
+    upper = 0.
+    for src, dst in ((0, 1), (1, 0)):
+        check_deadline(deadline)
+        changed = ~np.isin(keys[src], keys[dst])
+        count = int(changed.sum())
+        if not count:
+            continue
+        if count > 250_000:
+            return {'verified': False, 'reason': 'local_proof_patch_limit'}
+        patch = meshes[src].cloneRegion(mn.faceBitSetFromBools(changed))
+        proof = verify_surface_bound(patch, meshes[dst], tolerance, progress,
+                                     acceleration=acceleration, one_way=True, max_checks=1_000_000)
+        checks.append(dict(proof, direction=src, changed_faces=count))
+        if not proof['verified']:
+            return {'verified': False, 'reason': proof['reason'], 'checks': checks}
+        upper = max(upper, float(proof['upper_bound_mm']))
+    check_deadline(deadline)
+    return {'verified': True, 'method': 'repacked_patch_bounds', 'upper_bound_mm': upper,
+            'tolerance_mm': tolerance, 'checks': checks}
+
+
 def clamp_displacements(reference, candidate, tolerance, mm):
     """Project cumulative relaxation back to the original vertex budget."""
     from meshlib import mrmeshnumpy as mn

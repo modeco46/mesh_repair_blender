@@ -312,7 +312,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
         return mesh, info
 
 
-def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
+def _clean(mesh, mm, settings, tracker, audit, folder, deadline, *, seam_repair=None):
     from .engine import diagnostics, repair_reconstruction_intersections, valid
     if not mesh.topology.isClosed() or not mesh.topology.checkValidity():
         raise ValueError('Поверхность разомкнулась при переводе в координаты Blender.')
@@ -327,11 +327,20 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
         raise ValueError('Нет сохраняемых замкнутых тел.')
     if keep.count() != mesh.topology.numValidFaces():
         mesh = mesh.cloneRegion(keep)
-    info = diagnostics(mesh, mm)
-    if 0 < info['self_intersecting_faces'] <= 256:
+    geometry = {}
+    info = diagnostics(mesh, mm, geometry=geometry)
+    collisions = info['self_intersecting_faces']
+    reference = mesh
+    if collisions > 64 and seam_repair is not None:
+        # The short float-roundoff relaxation below only handles small contact
+        # sets. Try the local edge and patch solver before eight global retries.
+        resolved = seam_repair(mesh, geometry['collisions'])
+        if resolved is not None:
+            return resolved
+    if 0 < collisions <= 256:
         edits = {'warnings': [], 'acceleration': audit['acceleration']}
-        reference = mesh
         mesh, info = repair_reconstruction_intersections(mesh, info, mm, settings, tracker, edits, lambda _: None,
+                                                       initial_collisions=geometry['collisions'],
                                                        try_roundoff_repair=True, deadline=deadline,
                                                        stage='Исправление пересечений после Boolean')
         audit.setdefault('rounding_repairs', []).append(edits['reconstruction_local_repair'])
@@ -341,6 +350,11 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
                                                        audit['acceleration'], folder, deadline)
             audit.setdefault('seam_repairs', []).append(extra)
     if not valid(info):
+        if 0 < collisions <= 64 and seam_repair is not None:
+            # Start from the Boolean, never compound unsuccessful relaxations.
+            resolved = seam_repair(reference, geometry['collisions'])
+            if resolved is not None:
+                return resolved
         raise ValueError(f"После проверки осталось пересекающихся граней: {info['self_intersecting_faces']}.")
     if info['components'] > 1:
         # Inside tests are valid after the complete collision check. Disjoint solids survive.
@@ -360,6 +374,23 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline):
             if not valid(info):
                 raise ValueError('Проверка внешних оболочек не пройдена.')
     return mesh, info
+
+
+def _clean_boolean(raw, reference, operands, mm, settings, tracker, report, step, folder, deadline):
+    """Use the same verified local recovery on a solid, a union or an outer hull."""
+    from .surface_recovery import recover_union
+
+    def repair(candidate, hits):
+        check = step['seams'] = {'accepted': False, 'initial_intersecting_faces': hits.count()}
+        try:
+            return recover_union(reference, operands, candidate, mm, settings, tracker, report, deadline, check,
+                                 initial_collisions=hits)
+        except (ValueError, RuntimeError, MemoryError) as exc:
+            check['reason'] = str(exc)
+            return None
+
+    return _clean(raw, mm, settings, tracker, report['surface_union'], folder, deadline,
+                  seam_repair=None if settings.strict_tolerance else repair)
 
 
 def decimate_endpoints(part, mm, q, *, region=None, scale=1.):
@@ -419,8 +450,11 @@ def _retry_operand(original, part, mm, settings, tracker, report, operand, folde
             check_deadline(stop)
             candidate = _exact(prepared, 'union', mm, folder, stop)
             check_deadline(stop)
-            candidate, info = _clean(candidate, mm, settings, tracker, report['surface_union'], folder, stop)
+            candidate, info = _clean_boolean(candidate, original, original, mm, settings, tracker, report,
+                                               trial, folder, stop)
             check_deadline(stop)
+            if trial.get('seams', {}).get('accepted'):
+                operand['verified_seams'] = True
             trial['accepted'] = True
             operand['adaptive_conditioning'] = True
             return candidate, info
@@ -433,7 +467,6 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
     # Positive-winding union can produce sub-float slivers in a folded solid.
     # Its exterior facets are a second representation of this operand. Keep the
     # other operands untouched and verify the rebuilt assembly against the source.
-    audit = report['surface_union']
     original = part
     if not settings.strict_tolerance and not restore:
         operand['conditioning'] = {}
@@ -464,7 +497,8 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
         operand['attempts'].append(item)
         try:
             candidate = _exact(part, operation, mm, folder, deadline)
-            candidate, info = _clean(candidate, mm, settings, tracker, audit, folder, deadline)
+            candidate, info = _clean_boolean(candidate, original, original, mm, settings, tracker, report,
+                                               item, folder, deadline)
         except (RuntimeError, ValueError) as exc:
             item.update(accepted=False, reason=str(exc))
             if operation == 'union' and not early and not restore:
@@ -476,10 +510,13 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
                 continue
             raise
         item['accepted'] = True
+        if item.get('seams', {}).get('accepted'):
+            operand['verified_seams'] = True
         return candidate, info
 
 
-def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit):
+def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit, *,
+                    repaired_seams=False, acceleration=None, deadline=math.inf):
     """Cross-check two definitions of the solid before discounting multiply covered volume."""
     from .engine import same_closed_surface_topology, valid
     from .reduction import vertex_displacement_bound
@@ -493,11 +530,16 @@ def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit)
             or not same_closed_surface_topology(reference, after)
             or max(volume, after['signed_volume_mm3']) >= original_volume - slack or difference > slack):
         return False
-    # CGAL vertices are rounded to float32. Accept seam cleanup only if
-    # connectivity is identical and its displacement fits in the SAME budget.
+    # The cost of fixing float32 seams and the distance between the two
+    # independent results must fit in the same tolerance budget.
     movement = 0.
     if raw_hull is not exterior:
         proof = audit['hull_cleanup'] = vertex_displacement_bound(raw_hull, exterior, .5*q)
+        if (repaired_seams and proof.get('reason') == 'topology_changed'
+                and raw_hull.topology.isClosed() and raw_hull.topology.checkValidity()):
+            from .reduction import verify_retriangulation_bound
+            proof = audit['hull_cleanup'] = verify_retriangulation_bound(
+                raw_hull, exterior, .5*q, mm, acceleration, deadline)
         if not proof['verified']:
             return False
         movement = float(proof['upper_bound_mm'])
@@ -576,7 +618,7 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
 
 
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, *, supported_rims=False):
-    from .engine import DENSE_MESH_FACES, clean_json, valid
+    from .engine import DENSE_MESH_FACES, Progress, clean_json, valid
     started = time.monotonic()
     seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
     deadline = started + seconds
@@ -615,7 +657,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             if time.monotonic() >= deadline:
                 raise TimeoutError('Исчерпан бюджет времени поверхностного объединения.')
             if route == 'repair_operands':
-                for region in regions:
+                for index, region in enumerate(regions):
                     if time.monotonic() >= deadline:
                         raise TimeoutError('Исчерпан бюджет времени поверхностного ремонта.')
                     part = mesh.cloneRegion(region)
@@ -638,8 +680,15 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                                'has_self_intersection': damaged, 'collision_check': 'first_hit' if count is None else 'counted'}
                     item['operands'].append(operand)
                     if damaged:
-                        tracker.update(34, 'Исправление повреждённой оболочки')
-                        part, checked = _repair_operand(part, mm, settings, tracker, report, operand, folder,
+                        # Inner repairs have their own 0..100 progress. Do not
+                        # advance the entire job past the subsequent union.
+                        def progress(event, index=index):
+                            fraction = (index + event['percent']/100)/len(regions)
+                            tracker.update(33 + 7*fraction, f"Тело {index+1}/{len(regions)}. {event['stage']}")
+
+                        local = Progress(progress)
+                        local.update(0, 'Исправление повреждённой оболочки')
+                        part, checked = _repair_operand(part, mm, settings, local, report, operand, folder,
                                                         deadline, not single)
                         if single:
                             after = checked
@@ -649,6 +698,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 # result failed. Keep all other solids and restore the old path.
                 for i in restore:
                     operand = item['operands'][i]
+                    operand.pop('verified_seams', None)
                     part = mesh.cloneRegion(regions[i])
                     if part.volume() < 0:
                         part.topology.flipOrientation()
@@ -672,40 +722,42 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             raw_hull = candidate if route == 'exterior_arrangement' and overlap is not None else None
             compare_source = supported_rims or report.get('orientation', {}).get('method') == 'shared_sheets'
             original = source if source is not None and compare_source else mesh
-            repaired_seams = False
+            verified_parts = route != 'exterior_arrangement' and any(op.get('verified_seams') for op in item['operands'])
             if after is None:
-                try:
-                    candidate, after = _clean(candidate, mm, settings, tracker, item, folder, deadline)
-                except ValueError as exc:
-                    if (single or route == 'exterior_arrangement' or settings.strict_tolerance or
-                            not candidate.topology.isClosed() or not candidate.topology.checkValidity()):
-                        raise
-                    # Preserve all successful operand repairs. Retry just the
-                    # rounded contacts of the combined surface before a new hull.
-                    from .surface_recovery import recover_union
-                    seam = attempt['seams'] = {'initial_error': str(exc)}
-                    candidate, after = recover_union(original, mesh, candidate, mm, settings, tracker,
-                                                       report, deadline, seam)
-                    repaired_seams = True
-            if supported_rims and not repaired_seams:
+                candidate, after = _clean_boolean(candidate, original, mesh, mm, settings, tracker, report,
+                                                   attempt, folder, deadline)
+            repaired_seams = attempt.get('seams', {}).get('accepted', False)
+            if (supported_rims or (verified_parts and not single)) and not repaired_seams:
                 from .surface_recovery import recover_union
+                if 'seams' in attempt:
+                    attempt['rejected_seams'] = attempt.pop('seams')
                 candidate, after = recover_union(original, mesh, candidate, mm, settings, tracker,
                                                   report, deadline, attempt.setdefault('seams', {}), checked=after)
                 repaired_seams = True
             verified_overlap = False
-            slack = max(5e-5*sum(volumes), mesh.area()*settings.quality_mm)
+            # Signed volume can double-count a folded operand. Use its actual
+            # solid volume only after its shape and occupancy have both passed.
+            bounds = volumes
+            if verified_parts and not single:
+                bounds = [part.volume() if op.get('verified_seams') else vol
+                          for part, op, vol in zip(parts, item['operands'], volumes)]
+            slack = max(5e-5*sum(bounds), mesh.area()*settings.quality_mm)
             if raw_hull is not None and after['signed_volume_mm3'] < volumes[0]-slack:
                 # Signed volume counts a self-overlap twice. Cross-check the
                 # positive-winding union against the normal outer hull fallback.
                 from .adaptive import check_deadline, retry
                 with retry(report, 'verify_overlap_volume', deadline) as (trial, stop):
                     if trial is not None:
-                        verified_overlap = _verify_overlap(overlap, (candidate, after), raw_hull, mm, volumes[0], slack,
-                                                           settings.quality_mm, trial)
+                        verified_overlap = _verify_overlap(
+                            overlap, (candidate, after), raw_hull, mm, volumes[0], slack, settings.quality_mm,
+                            trial, repaired_seams=repaired_seams, acceleration=item['acceleration'], deadline=stop)
                         check_deadline(stop)
                         if verified_overlap:
                             candidate, after = overlap
-            if not verified_overlap and not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
+                            # The hull's audit belongs to the second solution.
+                            repaired_seams = False
+                            verified_parts = item['operands'][0].get('verified_seams', False)
+            if not verified_overlap and not max(bounds)-slack <= after['signed_volume_mm3'] <= sum(bounds)+slack:
                 if (single and route != 'exterior_arrangement'
                         and item['operands'][0]['has_self_intersection'] and valid(after)
                         and after['components'] == 1 and after['signed_volume_mm3'] < volumes[0]-slack):
@@ -725,7 +777,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 try:
                     fitted, fitted_info = recover_union(original, mesh, candidate, mm, settings, tracker,
                                                          report, deadline, seam, checked=after)
-                    if not max(volumes)-slack <= fitted_info['signed_volume_mm3'] <= sum(volumes)+slack:
+                    if not max(bounds)-slack <= fitted_info['signed_volume_mm3'] <= sum(bounds)+slack:
                         raise ValueError('Правка стыков изменила объём сборки.')
                 except (RuntimeError, ValueError, MemoryError, TimeoutError) as exc:
                     seam.update(accepted=False, reason=str(exc))
@@ -745,11 +797,11 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     raise ValueError('Суммарное отклонение от исходника превысило допуск.')
                 item['source_deviation'] = measured
             item.update(accepted=True, method=route, elapsed_seconds=time.monotonic()-started)
-            if repaired_seams:
+            if repaired_seams or verified_parts:
                 item['method'] = 'verified_seams'
             if adaptive:
                 item['adaptive_conditioning'] = True
-            if verified_overlap:
+            if verified_overlap and not verified_parts:
                 item['method'] = 'union_verified_by_exterior'
             attempt['accepted'] = True
             report['algorithm'] = 'surface_solid_union'

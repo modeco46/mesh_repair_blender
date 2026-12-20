@@ -292,16 +292,18 @@ def _cut_contacts(mesh, mm, hits, expand, movement):
     return trial
 
 
-def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit):
-    from .engine import diagnostics, repair_reconstruction_intersections
-    hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(raw))
+def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit, *, initial_collisions=None):
+    from .engine import topology_info, repair_reconstruction_intersections
+    hits = (mm.findSelfCollidingTrianglesBS(mm.MeshPart(raw))
+            if initial_collisions is None else initial_collisions)
     if not hits.any():
-        return raw, diagnostics(raw, mm)
+        return raw, dict(topology_info(raw, mm), self_intersecting_faces=0)
     region = hits | mm.findDegenerateFaces(mm.MeshPart(raw))
     mm.expand(raw.topology, region, 3)
     trial = su.decimate_endpoints(raw, mm, settings.quality_mm, region=region, scale=2.)
     trial = _solid_components(trial, mm, settings)
     hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(trial))
+    audit['after_local_decimation'] = hits.count()
     # Widen only the residual contacts. Cutting a full ring around every
     # initial collision can bridge a crease even when all vertices are close.
     for expand, movement in ((0, 0.), (0, settings.quality_mm*.02), (1, 0.), (1, 0.)):
@@ -317,25 +319,32 @@ def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit):
             trial, hits = candidate, remaining
         elif expand:
             break
-    info = diagnostics(trial, mm)
+    # hits belongs to the exact retained snapshot, including when a cut
+    # failed to improve it. Reuse this global test until the next edit.
+    info = dict(topology_info(trial, mm), self_intersecting_faces=hits.count())
     if info['self_intersecting_faces']:
         edits = {'acceleration': report['acceleration'], 'warnings': []}
         trial, info = repair_reconstruction_intersections(
-            trial, info, mm, settings, tracker, edits, lambda _: None, try_roundoff_repair=True,
+            trial, info, mm, settings, tracker, edits, lambda _: None, initial_collisions=hits, try_roundoff_repair=True,
             deadline=deadline, stage='Проверка стыков после объединения')
         audit['local_repair'] = edits['reconstruction_local_repair']
     return trial, info
 
 
-def recover_union(source, operands, raw, mm, settings, tracker, report, deadline, audit, *, checked=None):
-    """Reuse an assembled Boolean whose float32 seam cleanup failed."""
+def recover_union(source, operands, raw, mm, settings, tracker, report, deadline, audit, *,
+                  checked=None, initial_collisions=None):
+    """Recover a closed Boolean on a single operand or an assembled solid."""
     from .engine import valid
     check_deadline(deadline)
     q, accel = settings.quality_mm, report['acceleration']
     if checked is None:
-        raw = _solid_components(raw, mm, settings)
+        solid = _solid_components(raw, mm, settings)
+        if solid is not raw:
+            initial_collisions = None  # cloneRegion remaps face IDs
+        raw = solid
         tracker.update(50, 'Восстановление стыков объединённых тел')
-        result, after = _resolve_seams(raw, mm, settings, tracker, report, deadline, audit)
+        result, after = _resolve_seams(raw, mm, settings, tracker, report, deadline, audit,
+                                       initial_collisions=initial_collisions)
     else:
         result, after = raw, checked
     if not valid(after):

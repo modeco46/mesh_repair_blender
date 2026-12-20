@@ -1592,12 +1592,19 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                         hotspots.extend(outliers)
                         trial.update(points=len(hotspots), cause=last['reason'])
                         if hotspots and time.monotonic() + last['elapsed_seconds'] < stop:
+                            # A displacement near a repaired Boolean seam can
+                            # originate on either of two close surface fans.
+                            # Lock both even when the first miss was distance only.
+                            seam = report.get('surface_union', {}).get('method') == 'verified_seams'
+                            protect = bool(hits.count()) or seam
+                            trial['protect_contacts'] = protect
                             candidate, info, item = propose(last['error_scale'], 'protected_surface',
-                                                            protect_contacts=bool(hits.count()))
+                                                            protect_contacts=protect)
                             # New collapses can create a second contact at the
                             # edge of the locked region. Reuse all earlier locks.
                             if (candidate is None and item.get('reason') == 'self_intersections'
-                                    and failed_patch and 0 < failed_patch[1].count() < hits.count() <= 64
+                                    and failed_patch and 0 < failed_patch[1].count() <= 64
+                                    and (failed_patch[1].count() < hits.count() or (seam and not hits.any()))
                                     and time.monotonic() + item['elapsed_seconds'] < stop):
                                 more = rd.collision_hotspots(*failed_patch)
                                 added = sorted(set(more)-set(map(tuple, hotspots)))

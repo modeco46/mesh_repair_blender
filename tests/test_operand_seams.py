@@ -150,3 +150,39 @@ def test_hull_retriangulation_requires_independent_verification():
     open_mesh = mm.Mesh(raw)
     open_mesh.deleteFaces(mn.faceBitSetFromBools(np.arange(12) == 0))
     assert not su._verify_overlap(body, reference, open_mesh, mm, 2., .01, .002, {}, repaired_seams=True)
+
+
+def test_distance_only_miss_protects_both_sides_and_adds_new_contacts(tmp_path, monkeypatch):
+    source = box()
+    subdivide = mm.SubdivideSettings()
+    subdivide.smoothMode = False
+    subdivide.maxDeviationAfterFlip = 0
+    subdivide.maxEdgeLen = .05
+    subdivide.maxEdgeSplits = 10000
+    mm.subdivideMesh(source, subdivide)
+    source.pack()
+    report = {'acceleration': {'cuda_disabled': True}, 'algorithm': 'surface_solid_union',
+              'surface_union': {'method': 'verified_seams'}, 'warnings': [], 'steps': [],
+              'after': engine.diagnostics(source, mm)}
+    attempts = []
+
+    def propose(mesh, sdk, settings, tracker, **options):
+        assert mesh is source
+        points = set(map(tuple, options.get('frozen_points', [])))
+        attempts.append(points)
+        if not points:
+            moved = box()
+            subdivide.maxEdgeLen = .14
+            mm.subdivideMesh(moved, subdivide)
+            moved.points[mm.VertId(0)] += mm.Vector3f(-.018, 0., 0.)
+            moved.invalidateCaches()
+            return moved, [{'kind': 'curved'}]
+        assert options['protect_contacts']
+        return (folded_edges(1., 2) if len(attempts) == 3 else box()), [{'kind': 'curved'}]
+
+    monkeypatch.setattr(reduction, 'propose_reduction', propose)
+    result = engine.simplify_attempts(source, None, mm, engine.Settings(.01, simplify_curved=True),
+                                      engine.Progress(lambda _: None), report, lambda _: None, tmp_path)
+    assert len(attempts) == 4 and attempts[2] < attempts[3]
+    assert report['simplification']['search_stop'] == 'accepted_protected_surface'
+    assert engine.valid(engine.diagnostics(result, mm))

@@ -85,3 +85,27 @@ def test_duplicate_tab_lost_on_import_is_not_a_bore():
         assert len(result) == 2 and bound == pytest.approx(.0001)
     # A legitimate tab on a free edge must not be removed.
     assert len(orientation._prune_fins(vertices, faces[[0, 2]], .0005)[0]) == 2
+
+
+def test_decimation_keeps_the_extension_and_the_first_original_wall_faces(tmp_path):
+    from mesh_repair_blender.core.reduction import prepare_reduction, propose_reduction
+    vertices, faces = uneven_annulus_arrays()
+    source = mn.meshFromFacesVerts(faces, vertices)
+    result, audit = close(source, tmp_path)
+    solid = result[1]
+    detail, = audit['details']
+    prepared = prepare_reduction(solid, mm)
+    prepared['back_planes'] = [detail]
+    output, _ = propose_reduction(solid, mm, engine.Settings(.2, simplify_curved=True),
+                                  engine.Progress(lambda _: None), prepared=prepared)
+    assert set(map(tuple, vertices)) <= set(map(tuple, mn.getNumpyVerts(output)))
+    assert engine.valid(engine.diagnostics(output, mm))
+
+
+def test_intersection_vertices_are_tracked_by_position_not_old_face_ids(tmp_path):
+    body = folded_corner()
+    result, audit = close(body, tmp_path)
+    detail, = audit['details']
+    points = detail['rim_repair']['protected_points_mm']
+    assert len(points) >= 4
+    assert set(map(tuple, points)) <= set(map(tuple, mn.getNumpyVerts(result[1])))

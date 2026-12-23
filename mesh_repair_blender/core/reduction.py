@@ -136,10 +136,22 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         if prepared.get('back_planes'):
             points = mn.getNumpyVerts(candidate)
             for plane in prepared['back_planes']:
+                anchors = plane.get('rim_repair', {}).get('protected_points_mm')
+                if anchors:
+                    contacts = mm.FaceBitSet()
+                    part = mm.MeshPart(candidate)
+                    for point in anchors:
+                        hit = mm.findProjection(mm.Vector3f(*point), part)
+                        if hit.proj.face.valid() and hit.distSq <= plane['rounding_mm']**2:
+                            contacts.autoResizeSet(hit.proj.face)
+                    frozen |= mm.getIncidentFaces(candidate.topology, mm.getIncidentVerts(candidate.topology, contacts))
                 normal = np.array(plane['normal'])
                 depth = (points-plane['point_mm']) @ normal + plane['back_offset_mm']
                 lid = mn.vertBitSetFromBools(abs(depth) <= plane['rounding_mm'])
-                frozen |= mm.getIncidentFaces(candidate.topology, lid)
+                # Keep both ends of each new side strip. Collapsing the top
+                # into a fixed rim can bow a long original wall between samples.
+                strip = mm.getIncidentFaces(candidate.topology, lid)
+                frozen |= mm.getIncidentFaces(candidate.topology, mm.getIncidentVerts(candidate.topology, strip))
         if frozen.any():
             editable = candidate.topology.getValidFaces()-frozen
             params.region = editable

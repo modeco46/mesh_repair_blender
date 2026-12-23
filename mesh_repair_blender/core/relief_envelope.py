@@ -161,7 +161,11 @@ def _untangle(part, rings, mm, plane, vertices, faces, q):
     # triangle. A new collision elsewhere invalidates the entire trial.
     if maximum > limit or mm.findSelfCollidingTriangles(mm.MeshPart(trial), outCollidingPairs=None):
         return part
+    # Long skinny contact triangles can lose their middle while both endpoints
+    # still satisfy a vertex-only distance test. Preserve both sides of the seam.
+    anchors = [list(trial.points[v]) for v in mm.getIncidentVerts(trial.topology, colliding)]
     plane.update(rim_repair={'intersecting_faces_before': colliding.count(), 'intersecting_faces_after': 0,
+                             'protected_points_mm': anchors,
                              'lifted_vertices': len(lifts),
                              'moved_vertices': len(shifts), 'max_movement_mm': maximum, 'limit_mm': limit})
     return trial

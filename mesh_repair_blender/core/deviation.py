@@ -41,7 +41,8 @@ def inside_flags(vertices, distances, target, mm, quality_mm):
 
 
 def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None,
-                     progress=lambda value: None, emit=lambda text: None, *, allow_local=False):
+                     progress=lambda value: None, emit=lambda text: None, *, allow_local=False,
+                     collapsed_by_weld=()):
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
     source.pack()
@@ -84,6 +85,18 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
             'vertices_over_quality': int(np.count_nonzero(outer > quality_mm)),
             'top10': [{'vertex_id': int(i), 'coordinates_mm': vertices[i].tolist(),
                        'deviation_mm': float(outer[i])} for i in top]}
+    if collapsed_by_weld:
+        # Keep all original measurements and the unfiltered heatmap. Give
+        # a separate reading for the surviving surface only if IDs still match.
+        ids = np.concatenate([item['vertex_ids'] for item in collapsed_by_weld])
+        points = np.concatenate([item['positions_mm'] for item in collapsed_by_weld])
+        if ids.max() < len(vertices) and np.array_equal(vertices[ids], points):
+            rest = np.delete(outer, ids)
+            result['welded_fragments'] = {
+                'components': len(collapsed_by_weld), 'vertices': len(ids),
+                'max_deviation_mm': float(outer[ids].max()),
+                'remaining_surface_max_mm': float(rest.max(initial=0)),
+                'remaining_vertices_over_quality': int((rest > quality_mm).sum())}
     if allow_local:
         from .local_tolerance import LOCAL_FACTOR, check_source
         if quality_mm < result['max_deviation_mm'] <= LOCAL_FACTOR*quality_mm:

@@ -2,10 +2,22 @@
 import numpy as np
 
 
+def indexable(mesh, mm):
+    """A closed halfedge mesh need not be representable by Blender face indices.
+
+    A repeated endpoint pair is one edge in Blender. A degree-two vertex
+    in a closed triangulation belongs to two copies of the same triangle.
+    Coincident points with *different* indices are allowed.
+    """
+    return not (mm.hasMultipleEdges(mesh.topology) or mm.findInnerVertsOfDegree(mesh.topology, 2).any())
+
+
 def write_indexed_mesh(mesh, paths):
-    from meshlib import mrmeshnumpy as mn
+    from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
     mesh.pack()
+    if not indexable(mesh, mm):
+        raise ValueError('Остались кратные рёбра или двойные грани. Blender не сможет сохранить связность сетки.')
     # Native Vector3f coordinates are promoted to float64 by the NumPy binding.
     vertices = np.asarray(mn.getNumpyVerts(mesh), dtype=np.float32)
     faces = mn.getNumpyFaces(mesh.topology)
@@ -31,4 +43,5 @@ def write_indexed_mesh(mesh, paths):
         for path in created:
             path.unlink(missing_ok=True)
         raise
-    return {'format': 'indexed_arrays', 'exact_roundtrip': True, 'vertices': len(vertices), 'triangles': len(faces)}
+    return {'format': 'indexed_arrays', 'exact_roundtrip': True, 'unique_edges_and_faces': True,
+            'vertices': len(vertices), 'triangles': len(faces)}

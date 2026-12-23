@@ -131,3 +131,13 @@ def test_small_import_slit_can_use_component_route(tmp_path, monkeypatch):
     assert trial is not None and engine.valid(after)
     assert report['surface_union']['method'] == 'verified_seams'
     assert not mm.hasMultipleEdges(trial.topology)
+
+
+def test_blender_transfer_rejects_a_closed_fin_before_publication(tmp_path):
+    from mesh_repair_blender.core.transfer import write_indexed_mesh
+    mesh = fin()
+    assert engine.valid(engine.diagnostics(mesh, mm))
+    outputs = tmp_path/'points.npy', tmp_path/'triangles.npy'
+    with pytest.raises(ValueError, match='кратные рёбра'):
+        write_indexed_mesh(mesh, outputs)
+    assert not any(p.exists() for p in outputs)

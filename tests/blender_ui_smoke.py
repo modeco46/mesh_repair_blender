@@ -76,6 +76,69 @@ def check_crossed_tube(addon, context, operator):
             print("CHECKED_REPAIR_OK", settings.quality_mm, report["after"]["triangles"])
 
 
+def check_result_recovery(addon, context, operator):
+    import tempfile
+    from unittest.mock import patch
+
+    bridge = sys.modules[addon.create_mesh_object.__module__]
+    bpy.ops.mesh.primitive_cube_add(size=3)
+    src = context.active_object
+    runtime = context.window_manager.mesh_repair_runtime
+    assert addon._begin(context, "repair", operator) == {"RUNNING_MODAL"}
+    job = addon._ACTIVE
+    assert job["process"].wait(timeout=60) == 0
+    modal = addon._MeshRepairModal()
+    modal._mesh_repair_job_id = job["id"]
+    objects, meshes = len(bpy.data.objects), len(bpy.data.meshes)
+    # Simulate a layer change just after Blender linked the object.
+    place = bridge._place
+
+    def interrupted(*args):
+        place(*args)
+        raise RuntimeError("simulated import error")
+
+    with patch.object(bridge, "_place", interrupted):
+        assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
+    assert (len(bpy.data.objects), len(bpy.data.meshes)) == (objects, meshes)
+    assert runtime.stage == "Ошибка импорта" and not runtime.busy
+    assert src.select_get() and not src.hide_get() and context.active_object == src
+    assert job["directory"].is_dir() and addon._pending_result()
+    assert json.loads(bpy.data.texts[runtime.report_text].as_string())["status"] == "import_error"
+    events = []
+    addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
+    actions = [args[0] for name, args, _ in events if name == "operator"]
+    assert "mesh_repair.retry_import" in actions and "mesh_repair.save_result" in actions
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp)/"result.stl"
+        src.select_set(False)
+        assert bpy.ops.mesh_repair.save_result(filepath=str(path)) == {"FINISHED"}
+        assert path.stat().st_size == 84 + 50*12
+        assert bpy.ops.wm.stl_import(filepath=str(path)) == {"FINISHED"}
+        obj = context.active_object
+        assert len(obj.data.polygons) == 12 and abs(obj.dimensions.x - 3) < 1e-5
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+    # A non-selectable collection must not make the object disappear.
+    layer = context.view_layer
+    blocked = bpy.data.collections.new("locked")
+    context.scene.collection.children.link(blocked)
+    blocked.hide_select = True
+    layer.update()
+    layer.active_layer_collection = layer.layer_collection.children[blocked.name]
+    src.select_set(True)
+    with patch.object(addon.subprocess, "Popen", side_effect=AssertionError("unexpected recalculation")):
+        assert bpy.ops.mesh_repair.retry_import() == {"FINISHED"}
+    layer.update()
+    result = runtime.result_object
+    assert result and result.select_get() and result.visible_get() and result == context.active_object
+    assert src.hide_get() and not addon._pending_result() and runtime.stage == "Готово"
+    assert len(result.data.polygons) == 12 and result.name not in blocked.objects
+    assert json.loads(bpy.data.texts[runtime.report_text].as_string())["status"] == "repaired"
+    assert not bpy.ops.mesh_repair.retry_import.poll()
+    bpy.data.collections.remove(blocked)
+    print("CHECKED_RESULT_RECOVERY_OK")
+
+
 def main():
     root = Path(os.environ.get("MESH_REPAIR_ADDON_ROOT", Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(root))
@@ -195,7 +258,10 @@ def main():
         pass
     else:
         raise AssertionError("Edited geometry must not accept the old snapshot")
+    check_result_recovery(addon, context, operator)
+    previous = addon._CACHED_JOB_DIR
     check_crossed_tube(addon, context, operator)
+    assert not previous.exists()
     # A genuine worker failure must replace the previous successful report.
     bpy.ops.object.select_all(action="DESELECT")
     bad_mesh = bpy.data.meshes.new("degenerate")
@@ -220,6 +286,7 @@ def main():
         assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
         assert runtime.stage == "Ошибка" and runtime.report_text != old_report
         failure = json.loads(bpy.data.texts[runtime.report_text].as_string())
+        assert not bpy.ops.mesh_repair.save_result.poll() and not bpy.ops.mesh_repair.retry_import.poll()
         assert failure["status"] == "error" and failure["settings"]["quality_mm"] > 0
         assert not job["directory"].exists()  # Report survives temporary-directory cleanup.
         if missing_result:

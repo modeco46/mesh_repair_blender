@@ -397,9 +397,11 @@ def _repair_boolean_contacts(source, mesh, info, mm, settings, tracker, audit, a
 def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
     from .engine import clean_json
     n = info['components']
+    forks = settings.extend_relief_base and report.get('orientation', {}).get('nonmanifold_edges')
+    raw_voxels = settings.request_voxel_fallback and not settings.voxelize_capped_relief
     if (not 0 < info['boundary_loops'] <= 256 or n > 128 or not info['topology_valid']
             or n*((info['triangles']+7)//8) > 128*1024**2
-            or (settings.request_voxel_fallback and not settings.voxelize_capped_relief)):
+            or (raw_voxels and not forks)):
         return None
     started = time.monotonic()
     deadline = started + min(60., settings.union_max_seconds)
@@ -412,9 +414,28 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             if time.monotonic() >= deadline:
                 return None
             rings = _rims(part, mm, edge_budget)
-            edge_budget -= sum(len(r.vertices) for r in rings)
             plane = _supporting_plane(part, rings, settings.quality_mm) if rings else None
+            # A strip can be welded into the wall or remain as flat tabs at
+            # its foot. In the latter case the mesh has no fork until a lid
+            # covers these tabs, creating duplicate faces in the Blender mesh.
+            tabs = (plane and plane['recognition'] != 'near_planar_walls'
+                    and any(np.any(abs(r.normals @ plane['normal']) > .999) for r in rings)
+                    and any(np.any(abs(r.normals @ plane['normal']) < .02) for r in rings))
+            if rings and settings.extend_relief_base and (forks or tabs):
+                from .wall_strips import recover_strips
+                rebuilt = recover_strips(part, mm, settings.quality_mm, report['acceleration'],
+                                          plane=plane if tabs else None)
+                if rebuilt is not None:
+                    candidate, proof = rebuilt
+                    contours = _rims(candidate, mm, edge_budget)
+                    support = _supporting_plane(candidate, contours, settings.quality_mm)
+                    if support and support['recognition'] == 'extrusion_walls':
+                        support.update(wall_recovery=proof, rounding_mm=proof['plane_precision_mm'])
+                        part, rings, plane = candidate, contours, support
+            edge_budget -= sum(len(r.vertices) for r in rings)
             bodies.append((part, rings, plane))
+        if raw_voxels and not any(p and 'wall_recovery' in p for _, _, p in bodies):
+            return None
         boxes = [part.computeBoundingBox() for part, _, _ in bodies]
         lower = np.array([list(b.min) for b in boxes])
         upper = np.array([list(b.max) for b in boxes])
@@ -568,7 +589,7 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                     'method': method, 'patch_triangles': patch.count(), 'interior_only': hidden, **extra}
             if plane:
                 item.update(plane)
-                if plane['recognition'] == 'relief_envelope':
+                if plane['recognition'] == 'relief_envelope' or 'wall_recovery' in plane:
                     from .relief_envelope import check_base
                     if not check_base(candidate, item, mm):
                         raise ValueError('Площадь или связность нового основания не прошла проверку.')

@@ -8,6 +8,7 @@ import tempfile
 import time
 import numpy as np
 from .compute import capabilities, component_ids, cuda_module
+from .transfer import indexable
 
 
 DENSE_WINDING_VOXEL_LIMIT = 64_000_000
@@ -1263,7 +1264,7 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
         candidate.invalidateCaches()
         candidate.pack()
         info = diagnostics(candidate, mm)
-        if not valid(info):
+        if not valid(info) or not indexable(candidate, mm):
             item['reason'] = 'cleanup_topology_changed'
         elif info['components'] != report['after']['components']:
             item['reason'] = 'cleanup_shell_count_changed'
@@ -1295,7 +1296,8 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
 def _preserve_new_backs(prepared, report):
     backing = report.get('relief_backing', {})
     if backing.get('accepted'):
-        prepared['back_planes'] = [d for d in backing['details'] if d.get('recognition') == 'relief_envelope']
+        prepared['back_planes'] = [d for d in backing['details']
+                                   if d.get('recognition') == 'relief_envelope' or 'wall_recovery' in d]
 
 
 def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdir, shape_reference=None):
@@ -1330,6 +1332,13 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                    and not settings.strict_tolerance and report.get('algorithm') not in
                    {'sparse_openvdb_winding', 'closed_openvdb_level_set'})
     guarded = report.get('adaptive_repair', {}).get('before_reduction', {}).get('accepted', False)
+    # Protected strips keep their pre-reduction bound. A fresh QEM pass
+    # cannot buy back any of the tolerance already used by these walls.
+    backing = report.get('relief_backing', {})
+    protected_bound = max((d['wall_recovery']['upper_bound_mm'] for d in backing.get('details', ())
+                           if backing.get('accepted') and d.get('verify_base') and 'wall_recovery' in d), default=0.)
+    if protected_bound:
+        summary['protected_wall_bound_mm'] = protected_bound
 
     def propose(factor, phase, base=None, *, protect_contacts=False):
         nonlocal shellwise, prepared
@@ -1383,6 +1392,8 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 check['reason'] = 'self_intersections'
             elif not valid(info):
                 check['reason'] = 'topology_changed'
+            elif not indexable(candidate, mm):
+                check['reason'] = 'duplicate_edges_or_faces'
             elif info['components'] != original['components']:
                 check['reason'] = 'kept_shell_count_changed'
             elif not same_closed_surface_topology(original, info):
@@ -1660,7 +1671,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 break
             if (not settings.strict_tolerance and item.get('pass', 0) >= 3
                     and info['triangles'] <= original['triangles']*.5
-                    and item['verification']['max_deviation_mm'] >= .8*settings.quality_mm):
+                    and max(protected_bound, item['verification']['max_deviation_mm']) >= .8*settings.quality_mm):
                 # All three passes already succeeded. A larger single-pass
                 # error often prevents the second and third passes altogether.
                 summary['search_stop'] = 'multi_pass_near_budget'
@@ -1751,7 +1762,7 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
             item['reason'] = 'no_reducible_edges'
             return current
         after = item['candidate'] = diagnostics(candidate, mm)
-        if not valid(after) or not same_closed_surface_topology(before, after):
+        if not valid(after) or not same_closed_surface_topology(before, after) or not indexable(candidate, mm):
             item['reason'] = 'planar_finish_topology_changed'
             return current
         if abs(after['signed_volume_mm3'] / reference.volume() - 1) > MAX_SIMPLIFICATION_VOLUME_CHANGE:
@@ -1989,7 +2000,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.6',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.7',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2514,7 +2525,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         else:
             report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
                 map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
-                allow_local=not settings.strict_tolerance and final_measurement is None)
+                allow_local=not settings.strict_tolerance and final_measurement is None,
+                collapsed_by_weld=orientation.get('collapsed_by_weld', ()))
             if final_measurement is not None and report['source_deviation']['vertices_over_quality']:
                 raise RuntimeError('После записи STL превышен допуск исходной поверхности.')
     except (RuntimeError, MemoryError) as exc:
@@ -2549,6 +2561,12 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                    f"максимум {deviation:.6g} мм, локальный предел {allowance['limit_mm']:.6g} мм.")
         report['warnings'].append(message)
         emit(message)
+    elif (report['source_deviation'].get('welded_fragments', {}).get('remaining_vertices_over_quality') == 0
+          and deviation > settings.quality_mm):
+        fragments = report['source_deviation']['welded_fragments']
+        report['warnings'].append(f"При склейке исчезло мелких фрагментов: {fragments['components']}. "
+                                  f"Максимум на них {fragments['max_deviation_mm']:.6g} мм, "
+                                  f"на оставшейся поверхности {fragments['remaining_surface_max_mm']:.6g} мм.")
     elif deviation is not None and (not math.isfinite(deviation) or deviation > settings.quality_mm):
         report['warnings'].append(f'Отклонение наружных вершин исходника {deviation:.6g} мм '
                                   f'превышает выбранный шаг {settings.quality_mm:g} мм. Проверьте места ремонта.')

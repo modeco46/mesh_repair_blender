@@ -20,7 +20,7 @@ from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty,
 from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ExportHelper
 
-from .bridge import create_mesh_object, write_selected_stl
+from .bridge import create_mesh_object, write_result_stl, write_selected_stl
 from . import heatmap
 from .core import checked_repair
 from .core.tolerance_curve import current_metrics, priced_advice, RATIO_TARGET
@@ -308,8 +308,61 @@ def _apply_checked_quality(context, job, report):
         _ADVICE["prepared"] = checked_repair.read_result(job["core_dir"])
 
 
+@persistent
+def _forget_result(*unused):
+    global _CACHED_JOB_DIR, _LAST_REPAIR
+    _LAST_REPAIR = None
+    if _CACHED_JOB_DIR is not None:
+        shutil.rmtree(_CACHED_JOB_DIR, ignore_errors=True)
+        _CACHED_JOB_DIR = None
+
+
+def _cache_result(job, report):
+    """One checked snapshot for import recovery, STL export and the deviation map."""
+    global _CACHED_JOB_DIR, _LAST_REPAIR
+    info = report.get("after", {})
+    transfer = report.get("serialization", {})
+    if not (report.get("status") in {"repaired", "repaired_multiple_shells"}
+            and info.get("closed") and info.get("topology_valid")
+            and info.get("boundary_loops") == info.get("self_intersecting_faces") == 0
+            and transfer.get("exact_roundtrip") and transfer.get("triangles") == info.get("triangles")
+            and job["vertices"].is_file() and job["faces"].is_file()):
+        raise ValueError("Нет проверенной сетки для импорта.")
+    _forget_result()
+    job.update(pending=True, repair_status=report["status"], report_name="")
+    _CACHED_JOB_DIR = job["directory"]
+    _LAST_REPAIR = job
+
+
+def _place_result(context, job, runtime):
+    if context.scene.session_uid != job["scene_uid"]:
+        raise ValueError("Вернитесь в исходную сцену и добавьте результат.")
+    heatmap.hide()
+    repaired = create_mesh_object(context, job["vertices"], job["faces"],
+                                  job["result_name"], job["mm_per_unit"])
+    job.update(result_object=repaired, pending=False)
+    runtime.result_object = repaired
+    repaired["mesh_repair_report"] = job["report_name"]
+    repaired["mesh_repair_quality_mm"] = job["quality_mm"]
+    # Hide only the actual inputs still present in this layer, never a
+    # replacement object which inherited a source name while the worker ran.
+    if job["hide_sources"]:
+        for source in list(context.view_layer.objects):
+            if source.session_uid in job["source_uids"]:
+                try:
+                    source.hide_set(True)
+                except RuntimeError:
+                    pass  # The result is already visible and usable.
+    runtime.message = f"Создан объект {repaired.name}."
+    runtime.progress, runtime.stage = 100, "Готово"
+
+
+def _pending_result():
+    return _LAST_REPAIR is not None and _LAST_REPAIR.get("pending", False)
+
+
 def _finish_job(context, job):
-    global _ACTIVE, _CACHED_JOB_DIR, _LAST_REPAIR
+    global _ACTIVE
     runtime = _runtime(context)
     _read_progress(job, runtime)
     job["log_stream"].close()
@@ -354,9 +407,17 @@ def _finish_job(context, job):
                 _ADVICE["report"] = report.get("tolerance_advice")
                 if status == "ok" and job["operation"] == "check":
                     _apply_checked_quality(context, job, report)
+            if status == "ok" and job["operation"] == "repair":
+                _cache_result(job, report)
+                retain_job = True
+                runtime.result_object = None
             text = _store_report(job["result_name"], report)
-            runtime.report_text = text.name
-            _update_summary(runtime, report, job["operation"])
+            job["report_name"] = runtime.report_text = text.name
+            if status in {"ok", "voxel_fallback_available", "retry_without_sharpening"}:
+                _update_summary(runtime, report, job["operation"])
+            elif report.get("reconstruction_validation"):
+                _update_summary(runtime, report, job["operation"])
+                runtime.has_result = False
         if status in {"retry_without_sharpening", "voxel_fallback_available"}:
             runtime.retry_available = status == "retry_without_sharpening"
             runtime.voxel_retry_available = status == "voxel_fallback_available" or job.get("request_voxels", False)
@@ -371,33 +432,19 @@ def _finish_job(context, job):
             runtime.message = result.get("message", "Неизвестная ошибка worker.")
             return
         if job["operation"] == "repair":
-            heatmap.hide()
-            repaired = create_mesh_object(context, job["vertices"], job["faces"],
-                                          job["result_name"], job["mm_per_unit"])
-            repaired["mesh_repair_report"] = runtime.report_text
-            repaired["mesh_repair_quality_mm"] = job["quality_mm"]
-            runtime.result_object = repaired
-            job["result_object"] = repaired
-            _LAST_REPAIR = job
-            if job["hide_sources"]:
-                for name in job["source_names"]:
-                    source = bpy.data.objects.get(name)
-                    if source is not None:
-                        source.hide_set(True)
-            runtime.message = f"Создан объект {repaired.name}."
-            if _CACHED_JOB_DIR is not None:
-                shutil.rmtree(_CACHED_JOB_DIR, ignore_errors=True)
-            _CACHED_JOB_DIR = job["directory"]
-            retain_job = True
+            if not retain_job:
+                raise ValueError("Отсутствует отчёт проверки сетки.")
+            _place_result(context, job, runtime)
         else:
             runtime.message = "Проверка завершена."
-        runtime.progress = 100
-        runtime.stage = "Готово"
+            runtime.progress, runtime.stage = 100, "Готово"
     except Exception as exc:
-        runtime.stage = "Ошибка импорта"
+        runtime.stage = "Ошибка импорта" if retain_job else "Ошибка"
         runtime.message = str(exc)
         if report is not None and runtime.report_text:
-            report.update(status="import_error", error=str(exc))
+            report.update(status="import_error" if retain_job else "error", error=str(exc))
+            if retain_job:
+                report["verified_repair_status"] = job["repair_status"]
             text = bpy.data.texts[runtime.report_text]
             text.clear()
             text.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
@@ -458,6 +505,8 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
             "event_tail": deque(maxlen=120),
             "diagnostics": {},
             "source_names": [obj.name for obj in context.selected_objects if obj.type == "MESH"],
+            "scene_uid": context.scene.session_uid,
+            "source_uids": {obj.session_uid for obj in context.selected_objects if obj.type == "MESH"},
             "quality_mm": settings.quality_mm,
             "request_voxels": request_voxels,
             "hide_sources": settings.hide_sources,
@@ -625,6 +674,67 @@ class MESH_REPAIR_OT_stop(Operator):
         return {"FINISHED"}
 
 
+class MESH_REPAIR_OT_retry_import(Operator):
+    bl_idname = "mesh_repair.retry_import"
+    bl_label = "Добавить в сцену"
+    bl_description = "Добавить последнюю проверенную сетку без повторного ремонта"
+
+    @classmethod
+    def poll(cls, context):
+        return (_ACTIVE is None and _pending_result() and context.mode == "OBJECT"
+                and context.scene.session_uid == _LAST_REPAIR["scene_uid"])
+
+    def execute(self, context):
+        runtime = _runtime(context)
+        job = _LAST_REPAIR
+        try:
+            _place_result(context, job, runtime)
+        except Exception as exc:
+            runtime.stage, runtime.message = "Ошибка импорта", str(exc)
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        runtime.operation = "repair"
+        runtime.retry_available = runtime.voxel_retry_available = False
+        runtime.report_text = job["report_name"]
+        text = bpy.data.texts.get(runtime.report_text)
+        if text:
+            report = json.loads(text.as_string())
+            report["previous_import_error"] = report.pop("error", "")
+            report["status"] = job["repair_status"]
+            text.clear()
+            text.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            _update_summary(runtime, report, "repair")
+        _redraw(context)
+        return {"FINISHED"}
+
+
+class MESH_REPAIR_OT_save_result(Operator, ExportHelper):
+    bl_idname = "mesh_repair.save_result"
+    bl_label = "Сохранить STL"
+    bl_description = "Сохранить результат ремонта в миллиметрах без последующих правок в сцене"
+    filename_ext = ".stl"
+    filter_glob: StringProperty(default="*.stl", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return (_ACTIVE is None and _LAST_REPAIR is not None and
+                (_pending_result() or (_runtime(context).operation == "repair"
+                 and _runtime(context).report_text == _LAST_REPAIR["report_name"])))
+
+    def invoke(self, context, event):
+        self.filepath = bpy.path.clean_name(_LAST_REPAIR["result_name"]) + ".stl"
+        return ExportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        try:
+            write_result_stl(_LAST_REPAIR["vertices"], _LAST_REPAIR["faces"], bpy.path.abspath(self.filepath))
+        except (OSError, ValueError, OverflowError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"STL сохранён в {self.filepath}")
+        return {"FINISHED"}
+
+
 class MESH_REPAIR_OT_save_report(Operator, ExportHelper):
     bl_idname = "mesh_repair.save_report"
     bl_label = "Сохранить JSON-отчёт"
@@ -704,7 +814,11 @@ class MESH_REPAIR_OT_details(Operator):
 
 
 def _stage_label(runtime):
-    return "Ошибка" if runtime.stage.startswith("Ошибка") else runtime.stage
+    if runtime.stage == "Ошибка импорта":
+        return "Сетка не добавлена в сцену"
+    if runtime.stage == "Ошибка" and runtime.operation == "repair":
+        return "Ремонт не завершён"
+    return runtime.stage
 
 
 def _metric(layout, label, value):
@@ -859,7 +973,14 @@ class MESHREPAIR_PT_panel(Panel):
             for line in textwrap.wrap(runtime.message, width=max(12, int((width - 30) / 7))):
                 box.label(text=line)
         elif runtime.message and (runtime.stage.startswith("Ошибка") or runtime.retry_available):
+            if runtime.stage == "Ошибка" and runtime.operation == "repair":
+                for line in textwrap.wrap(runtime.message.split(". ")[0][:110], width=max(12, int((width - 30) / 7))):
+                    box.label(text=line)
             box.operator("mesh_repair.details", icon="INFO")
+        if not runtime.busy and _pending_result():
+            box.label(text=_LAST_REPAIR["result_name"], icon="MESH_DATA")
+            box.operator("mesh_repair.retry_import", icon="ADD")
+            box.operator("mesh_repair.save_result", icon="EXPORT")
         if not runtime.busy and (runtime.operation == "check" or runtime.voxel_retry_available):
             _draw_advice(box, context, width)
         column = layout.column()
@@ -905,6 +1026,8 @@ class MESHREPAIR_PT_panel(Panel):
             advanced.prop(settings, "hide_sources")
             advanced.label(text="Временная папка")
             advanced.prop(settings, "temp_directory", text="")
+            if not _pending_result() and MESH_REPAIR_OT_save_result.poll(context):
+                advanced.operator("mesh_repair.save_result", icon="EXPORT")
             if runtime.report_text:
                 advanced.separator()
                 advanced.label(text="Отчёт", icon="TEXT")
@@ -919,6 +1042,8 @@ _CLASSES = (
     MESH_REPAIR_OT_apply_tolerance,
     MESH_REPAIR_OT_stop,
     MESH_REPAIR_OT_save_report,
+    MESH_REPAIR_OT_retry_import,
+    MESH_REPAIR_OT_save_result,
     MESH_REPAIR_OT_view_deviation,
     MESH_REPAIR_OT_details,
     MESHREPAIR_PT_panel,
@@ -930,19 +1055,21 @@ def register():
         bpy.utils.register_class(cls)
     bpy.app.handlers.depsgraph_update_post.append(_geometry_updated)
     bpy.app.handlers.load_post.append(_forget_advice)
+    bpy.app.handlers.load_post.append(_forget_result)
     bpy.app.handlers.undo_post.append(_forget_advice)
     bpy.types.Scene.mesh_repair_settings = PointerProperty(type=MeshRepairSettings)
     bpy.types.WindowManager.mesh_repair_runtime = PointerProperty(type=MeshRepairRuntime)
 
 
 def unregister():
-    global _ACTIVE, _CACHED_JOB_DIR, _LAST_REPAIR
+    global _ACTIVE
     bpy.app.handlers.depsgraph_update_post.remove(_geometry_updated)
     bpy.app.handlers.load_post.remove(_forget_advice)
+    bpy.app.handlers.load_post.remove(_forget_result)
     bpy.app.handlers.undo_post.remove(_forget_advice)
     _forget_advice()
     heatmap.hide()
-    _LAST_REPAIR = None
+    _forget_result()
     if _ACTIVE is not None:
         try:
             _ACTIVE["process"].terminate()
@@ -951,9 +1078,6 @@ def unregister():
         except Exception:
             pass
         _ACTIVE = None
-    if _CACHED_JOB_DIR is not None:
-        shutil.rmtree(_CACHED_JOB_DIR, ignore_errors=True)
-        _CACHED_JOB_DIR = None
     if hasattr(bpy.types.WindowManager, "mesh_repair_runtime"):
         del bpy.types.WindowManager.mesh_repair_runtime
     if hasattr(bpy.types.Scene, "mesh_repair_settings"):

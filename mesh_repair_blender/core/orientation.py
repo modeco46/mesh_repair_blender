@@ -193,11 +193,35 @@ def _prune_fins(vertices, faces, tolerance):
     return np.delete(faces, ids[near][remove], axis=0), float(distances[near][remove].max())
 
 
+def _collapsed_islands(mesh, mm, remap):
+    """Report only entire small components whose every face collapsed during welding."""
+    from meshlib import mrmeshnumpy as mn
+    groups, count = mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))
+    labels = component_ids(groups)
+    small = np.bincount(labels, minlength=count)[labels] < 50
+    if not small.any() or small.sum() > 4096:
+        return []
+    faces = mn.getNumpyFaces(mesh.topology)[small]
+    mapped = component_ids(remap)[faces]
+    collapsed = np.any(mapped == np.roll(mapped, 1, axis=1), axis=1)
+    labels = labels[small]
+    lost = np.setdiff1d(labels, labels[~collapsed])
+    points = mn.getNumpyVerts(mesh)
+    results = []
+    for group in lost:
+        region = faces[labels == group]
+        ids = np.unique(region)
+        results.append({'triangles': len(region), 'vertex_ids': ids.tolist(),
+                        'positions_mm': points[ids].tolist()})
+    return results
+
+
 def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0, *, sheet_settings=None,
                         fin_tolerance=0.):
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
     mesh = mm.Mesh(mesh)
+    original = True
     mesh.pack()
     before = mm.MeshComponents.getNumComponents(mm.MeshPart(mesh))
     verts, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
@@ -261,6 +285,7 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
                               negative_closed_components=orient_closed_components(mesh, mm))
             elif after < before or report['disoriented_edges'] or report['negative_closed_components'] or degenerate or duplicates or fins or (candidate.topology.isClosed() and not mesh.topology.isClosed()):
                 mesh = candidate
+                original = False
                 mesh.pack()
                 report.update(removed_degenerate_faces=degenerate, removed_duplicate_faces=duplicates)
                 if fins:
@@ -269,13 +294,19 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
             if weld_tolerance and not mesh.topology.isClosed():
                 count_before = mesh.topology.numValidFaces()
                 welded = mm.Mesh(mesh)
-                united = mm.uniteCloseVertices(welded, weld_tolerance)
+                # IDs refer to the loaded, packed input only before any rebuild.
+                remap = mm.VertMap() if before > 1 and original and count_before < 1_000_000 else None
+                united = mm.uniteCloseVertices(welded, weld_tolerance, True, remap)
                 report['approximate_weld_united_vertices'] = united
                 if united:
                     welded, followup = prepare_orientation(welded, mm)
                     if _opens_surface(_boundary(mesh), welded, report, 'approximate_weld'):
                         report['approximate_weld_united_vertices'] = 0
                     else:
+                        if remap is not None and followup['components_after'] < before:
+                            vanished = _collapsed_islands(mesh, mm, remap)
+                            if vanished:
+                                report['collapsed_by_weld'] = vanished
                         mesh = welded
                         report['approximate_weld_followup'] = followup
                 report['approximate_weld_removed_faces'] = count_before-mesh.topology.numValidFaces()

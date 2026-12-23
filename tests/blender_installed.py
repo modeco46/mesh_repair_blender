@@ -375,6 +375,39 @@ def check_sloping_relief(addon):
     print('INSTALLED_SLOPING_RELIEF_OK', info['triangles'], detail['back_offset_mm'], report['elapsed_seconds'])
 
 
+def check_redundant_walls(addon):
+    fixture = runpy.run_path(str(Path(__file__).with_name('rim_fixture.py')))
+    settings = bpy.context.scene.mesh_repair_settings
+    settings.quality_mm = .01
+    for tabs_only in (False, True):
+        bpy.ops.object.select_all(action='DESELECT')
+        vertices, faces = fixture['forked_frame_arrays'](tabs_only=tabs_only)
+        mesh = bpy.data.meshes.new('open frame')
+        mesh.from_pydata(vertices.tolist(), [], faces.tolist())
+        obj = bpy.data.objects.new('open frame', mesh)
+        bpy.context.collection.objects.link(obj)
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.context.view_layer.update()
+        assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+        runtime, report = finish(addon, addon._ACTIVE)
+        assert runtime.stage == 'Готово', report.get('error', runtime.message)
+        assert not report.get('voxel_passes') and report['serialization']['unique_edges_and_faces']
+        assert report['relief_backing']['details'][0]['wall_recovery']['redundant_faces'] == (1 if tabs_only else 5)
+        assert runtime.result_object == bpy.context.active_object and obj.hide_get()
+        assert len(runtime.result_object.data.polygons) == 32
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp)/'frame.stl')
+            assert bpy.ops.mesh_repair.save_result(filepath=path) == {'FINISHED'}
+            assert bpy.ops.wm.stl_import(filepath=path) == {'FINISHED'}
+            loaded = bpy.context.active_object.data
+            assert len(loaded.vertices) == 16 and len(loaded.polygons) == 32
+            ids = np.empty(len(loaded.loops), np.int32)
+            loaded.loops.foreach_get('edge_index', ids)
+            assert np.all(np.bincount(ids, minlength=len(loaded.edges)) == 2)
+        print('INSTALLED_WALL_RECOVERY_OK', tabs_only)
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -429,7 +462,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.6" and report["engine_revision"] == "blender-1.9.6"
+    assert report["blender_addon_version"] == "1.9.7" and report["engine_revision"] == "blender-1.9.7"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -453,6 +486,7 @@ def main():
     check_sloping_relief(addon)
     check_damaged_open_back(addon)
     check_damaged_open_back(addon, uneven=True)
+    check_redundant_walls(addon)
 
 
 if __name__ == "__main__":

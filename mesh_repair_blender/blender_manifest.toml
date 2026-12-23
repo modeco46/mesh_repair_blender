@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "mesh_repair_blender"
-version = "1.9.6"
+version = "1.9.7"
 name = "Mesh Repair"
 tagline = "Repair meshes with native CPU parallelism and NVIDIA CUDA"
 maintainer = "modeco46"
@@ -13,4 +13,4 @@ blender_version_min = "5.3.0"
 license = ["SPDX:LicenseRef-MeshRepair"]
 
 [permissions]
-files = "Use temporary jobs and export user-requested reports"
+files = "Use temporary jobs and export repaired meshes and reports"

@@ -42,6 +42,7 @@ class Settings:
     request_voxel_fallback: bool = False
     voxelize_capped_relief: bool = False   # Rebuild the verified back on the freshly exported selection for this retry.
     production_resolution_mm: float = .01   # Used only for Check and the voxel cost estimate.
+    extend_relief_base: bool = True
 
     def validate(self):
         if not math.isfinite(self.production_resolution_mm) or self.production_resolution_mm < 0:
@@ -1291,6 +1292,12 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
     return exported
 
 
+def _preserve_new_backs(prepared, report):
+    backing = report.get('relief_backing', {})
+    if backing.get('accepted'):
+        prepared['back_planes'] = [d for d in backing['details'] if d.get('recognition') == 'relief_envelope']
+
+
 def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdir, shape_reference=None):
     """Search measured error against the unchanged repaired reference; prove once."""
     from . import reduction as rd
@@ -1457,6 +1464,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                     summary['preparation_seconds'] = time.monotonic()-t
                 options['prepared'] = prepared if base is None else rd.prepare_reduction(
                     base, mm, components=original['components'])
+                _preserve_new_backs(options['prepared'], report)
             candidate, stages = reduce(working, mm, settings, tracker, error_scale=factor,
                 preserve_planar_corners=report.get('algorithm') in {
                     'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'closed_components_preserved'}, **options)
@@ -1650,6 +1658,13 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             if item.get('used_local_allowance'):
                 summary['search_stop'] = 'isolated_deviation_reached'
                 break
+            if (not settings.strict_tolerance and item.get('pass', 0) >= 3
+                    and info['triangles'] <= original['triangles']*.5
+                    and item['verification']['max_deviation_mm'] >= .8*settings.quality_mm):
+                # All three passes already succeeded. A larger single-pass
+                # error often prevents the second and third passes altogether.
+                summary['search_stop'] = 'multi_pass_near_budget'
+                break
             if item['verification']['max_deviation_mm'] < settings.quality_mm*1e-4:
                 # Exact planar collapse has no unused curved error budget.
                 break
@@ -1729,6 +1744,7 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
         # A simplified whole body can have <50 faces. The general reducer's
         # small-shell exclusion must not disable its planar finishing pass.
         prepared = {'candidate': current, 'protected': None, 'protected_count': 0}
+        _preserve_new_backs(prepared, report)
         candidate, stages = rd.propose_reduction(current, mm, planar, tracker, error_scale=.001, prepared=prepared)
         item['stages'] = stages
         if candidate.topology.numValidFaces() >= before['triangles']:
@@ -1973,7 +1989,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.5',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.6',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2014,7 +2030,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     mesh, orientation = prepare_orientation(mesh, mm,
         tracker.callback(5, 12, 'Согласование ориентации'),
         settings.quality_mm*.1 if settings.weld_close_vertices else 0,
-        sheet_settings=settings if try_sheets else None)
+        sheet_settings=settings if try_sheets else None, fin_tolerance=.25*settings.quality_mm)
     shared_sheets = orientation.get('method') == 'shared_sheets'
     report['orientation'] = orientation
     report['steps'].append({'name': 'Согласование ориентации', **orientation})
@@ -2057,7 +2073,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     from .adaptive import measure_exterior, surface_class
     guarded = None
     relief = try_relief_backing(mesh, info, mm, settings, tracker, report, folder)
-    if relief is not None and report['relief_backing'].get('adaptive_join'):
+    backing = report.get('relief_backing', {})
+    if (relief is not None and not backing.get('requires_surface_repair')
+            and (backing.get('adaptive_join') or backing.get('rim_repair'))):
         measured = measure_exterior(reference, relief[1], mm, settings.quality_mm, report, 'before_reduction')
         if measured is None:
             report['relief_backing'].update(accepted=False, reason='source_exterior_tolerance')

@@ -24,3 +24,20 @@ def folded_relief_arrays(*, bore):
     # is within the 0.005 mm budget even when STL rounding changes its sign.
     vertices[2*count] = (.998 if bore else .8, 0, .5)
     return vertices.astype(np.float32), np.asarray(faces,np.int32)
+
+
+def uneven_annulus_arrays(count=48):
+    # The two rims are cut at different, non-constant heights.
+    theta = np.arange(count)*2*np.pi/count
+    xy = np.column_stack((np.cos(theta), np.sin(theta)))
+    outer = np.column_stack((3*xy, .12*np.cos(3*theta)))
+    inner = np.column_stack((xy, .4+.13*np.sin(2*theta)))
+    top = np.vstack((outer, inner))
+    top[:, 2] = 2.
+    faces = []
+    for i in range(count):
+        j = (i+1) % count
+        a, b = i+count, j+count
+        u, v, s, t = i+2*count, j+2*count, a+2*count, b+2*count
+        faces.extend([(i,j,v), (i,v,u), (b,a,s), (b,s,t), (u,v,t), (u,t,s)])
+    return np.vstack((outer, inner, top)).astype(np.float32), np.array(faces, np.int32)

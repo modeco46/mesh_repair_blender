@@ -121,16 +121,26 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         params.touchBdVerts = False
         params.touchNearBdEdges = True
         params.bdVerts = candidate.topology.findBdVerts()
+        frozen = mm.FaceBitSet()
         if frozen_points:
             # Locate on the re-packed reference; face and vertex IDs before
             # packOptimally are not transferable to the decimator.
-            frozen = mm.FaceBitSet()
             part = mm.MeshPart(candidate)
             for point in frozen_points:
                 hit = mm.findProjection(mm.Vector3f(*point), part)
                 frozen.autoResizeSet(hit.proj.face)
             both = protect_contacts and _protect_contacts(part, frozen_points, frozen, mm, settings.quality_mm)
             mm.expand(candidate.topology, frozen, 5 if both else 2)
+        # The front can be closer to the new back than the QEM budget. Exclude
+        # the actual faces too: partitioned decimation rebuilds boundary flags.
+        if prepared.get('back_planes'):
+            points = mn.getNumpyVerts(candidate)
+            for plane in prepared['back_planes']:
+                normal = np.array(plane['normal'])
+                depth = (points-plane['point_mm']) @ normal + plane['back_offset_mm']
+                lid = mn.vertBitSetFromBools(abs(depth) <= plane['rounding_mm'])
+                frozen |= mm.getIncidentFaces(candidate.topology, lid)
+        if frozen.any():
             editable = candidate.topology.getValidFaces()-frozen
             params.region = editable
             params.bdVerts |= mm.getIncidentVerts(candidate.topology, frozen)

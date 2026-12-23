@@ -36,7 +36,8 @@ def retry(report, operation, deadline=math.inf):
 def measure_exterior(source, candidate, mm, q, report, stage):
     """Measure from the unwelded source. A new lid has no counterpart on the open side."""
     from .deviation import source_deviation
-    audit = report['adaptive_repair']
+    audit = report.setdefault('adaptive_repair', {
+        'attempts': [], 'max_attempts': MAX_ATTEMPTS, 'budget_seconds': EXTRA_SECONDS, 'elapsed_seconds': 0.})
     try:
         measured = source_deviation(source, candidate, mm, q, None, report['acceleration'])
     except (ValueError, RuntimeError, MemoryError) as exc:

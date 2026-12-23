@@ -44,7 +44,8 @@ def _selection_key(context):
     return (scene.session_uid, scene.frame_current_final, scene.unit_settings.scale_length, tuple(objects),
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
             settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
-            settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda)
+            settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda,
+            settings.extend_relief_base)
 
 
 def _current_advice(context):
@@ -102,6 +103,11 @@ class MeshRepairSettings(PropertyGroup):
         name="Склеивать близкие вершины", default=True,
         description="Порог склейки равен 0,1 от выбранного допуска",
     )
+    extend_relief_base: BoolProperty(
+        name="Достроить низ рельефа", default=True,
+        description="Продлить открытые края рельефа до нижней точки тела и закрыть общей плоскостью, "
+                    "сохранив внутренние отверстия. Направление определяется по основанию",
+    )
     restore_sharp_edges: BoolProperty(name="Восстанавливать острые рёбра", default=False)
     remove_small_shells: BoolProperty(name="Удалять оболочки < 50 граней", default=True)
     disable_cuda: BoolProperty(name="Без CUDA", default=False)
@@ -157,6 +163,7 @@ def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
         "simplify_curved": settings.simplify_curved,
         "strict_tolerance": settings.strict_tolerance,
         "weld_close_vertices": settings.weld_close_vertices,
+        "extend_relief_base": settings.extend_relief_base,
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
         "disable_cuda": settings.disable_cuda,
@@ -885,6 +892,7 @@ class MESHREPAIR_PT_panel(Panel):
             advanced.enabled = not runtime.busy
             advanced.label(text="Разрешение производства")
             advanced.prop(settings, "production_resolution_mm", text="мм")
+            advanced.prop(settings, "extend_relief_base")
             advanced.prop(settings, "restore_sharp_edges")
             advanced.prop(settings, "collapse_coplanar")
             if settings.collapse_coplanar:

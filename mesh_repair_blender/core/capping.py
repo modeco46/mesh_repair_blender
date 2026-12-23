@@ -38,6 +38,10 @@ def _cap_loop(part, ring, mm, deadline):
         hits = patch_collisions(part, trial, patch, mm).count()
         if not hits:
             return trial, method, 0
+        if method == 'centroid_fan':
+            # A concave outline can fold the fan across itself. Inherited
+            # defects do not justify sending such a lid to the solid solver.
+            continue
         if best is None or hits < best[2]:
             best = trial, method, hits
     # A crossing cap on an already damaged operand is only input to a

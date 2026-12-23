@@ -113,7 +113,7 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
         return {}
     packets, indices = [], []
     for i, (part, rings, plane) in enumerate(bodies):
-        if len(rings) != 1 or plane and plane['recognition'] == 'near_planar_walls':
+        if len(rings) != 1 or plane and plane['recognition'] in ('near_planar_walls', 'relief_envelope'):
             continue
         ring = rings[0]
         loop = mm.trackRightBoundaryLoop(part.topology, ring.edge)
@@ -185,6 +185,10 @@ def reduced_back_violation(reference, candidate, details, q, mm, acceleration):
     from .compute import Projector
     from .reduction import projection_arrays
 
+    from .relief_envelope import check_base
+    for detail in details:
+        if detail.get('verify_base') and not check_base(candidate, detail, mm):
+            return {'body': detail['body'], 'reason': 'base_geometry_changed'}
     planes = [d for d in details if 'cap_max_tilt_deg' in d]
     if not planes:
         return None
@@ -410,20 +414,29 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             rings = _rims(part, mm, edge_budget)
             edge_budget -= sum(len(r.vertices) for r in rings)
             plane = _supporting_plane(part, rings, settings.quality_mm) if rings else None
-            if rings and not plane and len(rings) != 1:
-                return None
             bodies.append((part, rings, plane))
-        if not any(plane or not rings for _, rings, plane in bodies):
-            return None
-        report['relief_backing'] = audit
         boxes = [part.computeBoundingBox() for part, _, _ in bodies]
         lower = np.array([list(b.min) for b in boxes])
         upper = np.array([list(b.max) for b in boxes])
-        # Include the new perimeter in grouping when the front touched its lid.
-        for i, (_, _, plane) in enumerate(bodies):
+        for i, (part, rings, plane) in enumerate(bodies):
+            if rings and plane is None and settings.extend_relief_base:
+                from .relief_envelope import recover_envelope
+                near = np.all((lower <= upper[i]) & (upper >= lower[i]), axis=1)
+                part, rings, plane = recover_envelope(part, rings, mm, settings.quality_mm,
+                                                      independent=near.sum() == 1)
+                bodies[i] = part, rings, plane
+            if rings and not plane and len(rings) != 1:
+                return None
+            # Include the actual new perimeter, also on tilted extrusions.
             if plane and plane['back_offset_mm']:
-                lower[i] -= .1*settings.quality_mm
-                upper[i] += .1*settings.quality_mm
+                from .height_field import _back_points
+                points = np.concatenate([ring.points for ring in rings])
+                bottom = _back_points(points, plane['point_mm'], np.array(plane['normal']), plane['back_offset_mm'])
+                lower[i] = np.minimum(lower[i], np.minimum(points.min(axis=0), bottom.min(axis=0)))
+                upper[i] = np.maximum(upper[i], np.maximum(points.max(axis=0), bottom.max(axis=0)))
+        if not any(plane or not rings for _, rings, plane in bodies):
+            return None
+        report['relief_backing'] = audit
         bounds_touch = np.all(lower[:, None] <= upper[None, :], axis=2)
         _, labels = connected_components(bounds_touch & bounds_touch.T, directed=False)
         group_sizes = np.bincount(labels).tolist()
@@ -555,6 +568,14 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
                     'method': method, 'patch_triangles': patch.count(), 'interior_only': hidden, **extra}
             if plane:
                 item.update(plane)
+                if plane['recognition'] == 'relief_envelope':
+                    from .relief_envelope import check_base
+                    if not check_base(candidate, item, mm):
+                        raise ValueError('Площадь или связность нового основания не прошла проверку.')
+                    # After union, part of a lid can legitimately become internal.
+                    item['verify_base'] = n == 1
+                if plane.get('rim_repair'):
+                    audit['rim_repair'] = True
                 if 'cap_max_tilt_deg' in plane:
                     points = np.concatenate([r.points for r in rings])
                     item['rim_bounds_mm'] = [points.min(axis=0).tolist(), points.max(axis=0).tolist()]

@@ -156,7 +156,45 @@ def _opens_surface(before, candidate, report, operation):
     return True
 
 
-def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0, *, sheet_settings=None):
+def _prune_fins(vertices, faces, tolerance):
+    """Remove a zero-thickness tab after either Blender or clean_triangles dropped its reverse.
+
+    The tip belongs to one triangle and its opposite edge already has two
+    other incident faces. A real triangular aperture lacks such a free tip.
+    """
+    degree = np.bincount(faces.ravel(), minlength=len(vertices))
+    tips = degree[faces] == 1
+    ids = np.flatnonzero(tips.sum(axis=1) == 1)
+    if not len(ids):
+        return faces, 0.
+    rows = faces[ids]
+    tip = rows[tips[ids]]
+    a, b = rows[~tips[ids]].reshape(-1, 2).T
+    base = vertices[b]-vertices[a]
+    delta = vertices[tip]-vertices[a]
+    t = np.einsum('ij,ij->i', base, delta)/np.einsum('ij,ij->i', base, base)
+    distances = np.linalg.norm(delta-np.clip(t, 0, 1)[:, None]*base, axis=1)
+    near = distances <= tolerance
+    if not near.any():
+        return faces, 0.
+
+    def keys(u, v):
+        return np.minimum(u, v).astype(np.int64)*len(vertices)+np.maximum(u, v)
+
+    candidates, inverse, counts = np.unique(keys(a[near], b[near]), return_inverse=True, return_counts=True)
+    total = np.zeros(len(candidates), dtype=np.int64)
+    for j in range(3):
+        edge = keys(faces[:, j], faces[:, (j+1) % 3])
+        idx = np.searchsorted(candidates, edge).clip(max=len(candidates)-1)
+        total += np.bincount(idx[edge == candidates[idx]], minlength=len(candidates))
+    remove = ((total == 3) & (counts == 1))[inverse]
+    if not remove.any():
+        return faces, 0.
+    return np.delete(faces, ids[near][remove], axis=0), float(distances[near][remove].max())
+
+
+def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0, *, sheet_settings=None,
+                        fin_tolerance=0.):
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
     mesh = mm.Mesh(mesh)
@@ -194,6 +232,11 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
                       'approximate_weld_mm': weld_tolerance, 'approximate_weld_united_vertices': 0,
                       'elapsed_seconds': time.monotonic()-started}
     verts, faces, degenerate, duplicates = clean_triangles(verts, faces)
+    fins = 0
+    if fin_tolerance and boundary[0] and mm.hasMultipleEdges(mesh.topology):
+        count = len(faces)
+        faces, displacement = _prune_fins(verts, faces, fin_tolerance)
+        fins = count-len(faces)
     progress(.3)
     faces, report = orient_consistently(verts, faces)
     if sheets:
@@ -216,10 +259,13 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
                 report.update(method='preserve_connectivity', retained_degenerate_faces=degenerate,
                               retained_duplicate_faces=duplicates,
                               negative_closed_components=orient_closed_components(mesh, mm))
-            elif after < before or report['disoriented_edges'] or report['negative_closed_components'] or degenerate or duplicates or (candidate.topology.isClosed() and not mesh.topology.isClosed()):
+            elif after < before or report['disoriented_edges'] or report['negative_closed_components'] or degenerate or duplicates or fins or (candidate.topology.isClosed() and not mesh.topology.isClosed()):
                 mesh = candidate
                 mesh.pack()
                 report.update(removed_degenerate_faces=degenerate, removed_duplicate_faces=duplicates)
+                if fins:
+                    report['removed_fins'] = {'triangles': fins, 'max_distance_mm': displacement,
+                                              'limit_mm': fin_tolerance}
             if weld_tolerance and not mesh.topology.isClosed():
                 count_before = mesh.topology.numValidFaces()
                 welded = mm.Mesh(mesh)

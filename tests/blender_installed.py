@@ -248,10 +248,10 @@ def check_extruded_backs(addon, *, tilted=False, layered=False):
           info['signed_volume_mm3'], info['triangles'])
 
 
-def check_damaged_open_back(addon):
+def check_damaged_open_back(addon, *, uneven=False):
     from mathutils import Matrix
     fixture = runpy.run_path(str(Path(__file__).with_name('rim_fixture.py')))
-    vertices, faces = fixture['folded_relief_arrays'](bore=True)
+    vertices, faces = fixture['uneven_annulus_arrays']() if uneven else fixture['folded_relief_arrays'](bore=True)
     bpy.ops.object.select_all(action='DESELECT')
     data = bpy.data.meshes.new('Perforated relief')
     data.from_pydata(vertices.tolist(), [], faces.tolist())
@@ -264,8 +264,12 @@ def check_damaged_open_back(addon):
     assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
     runtime, report = finish(addon, addon._ACTIVE)
     assert runtime.stage == 'Готово', report.get('error', runtime.message)
-    assert report['algorithm'] == 'surface_solid_union' and not report.get('voxel_passes')
-    assert runtime.back_contours == report['rim_capping']['loops'] == 2
+    assert not report.get('voxel_passes') and runtime.back_contours == 2
+    if uneven:
+        assert report['settings']['extend_relief_base'] and report['algorithm'] == 'surface_repair'
+        assert report['relief_backing']['details'][0]['direction'] == 'walls'
+    else:
+        assert report['algorithm'] == 'surface_solid_union' and report['rim_capping']['loops'] == 2
     assert report['relief_backing']['details'][0]['method'] == 'joint_planar_contours'
     info = report['after']
     assert info['closed'] and info['components'] == 1 and info['boundary_loops'] == info['self_intersecting_faces'] == 0
@@ -280,7 +284,8 @@ def check_damaged_open_back(addon):
     edge_ids = np.empty(len(restored.loops), np.int32)
     restored.loops.foreach_get('edge_index', edge_ids)
     assert np.all(np.bincount(edge_ids, minlength=len(restored.edges)) == 2)
-    print('INSTALLED_DAMAGED_OPEN_BACK_OK', runtime.back_contours, info['triangles'])
+    print('INSTALLED_UNEVEN_BACK_OK' if uneven else 'INSTALLED_DAMAGED_OPEN_BACK_OK',
+          runtime.back_contours, info['triangles'])
 
 
 def check_single_shell(addon):
@@ -424,7 +429,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.5" and report["engine_revision"] == "blender-1.9.5"
+    assert report["blender_addon_version"] == "1.9.6" and report["engine_revision"] == "blender-1.9.6"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -447,6 +452,7 @@ def main():
     check_extruded_backs(addon, tilted=True, layered=True)
     check_sloping_relief(addon)
     check_damaged_open_back(addon)
+    check_damaged_open_back(addon, uneven=True)
 
 
 if __name__ == "__main__":

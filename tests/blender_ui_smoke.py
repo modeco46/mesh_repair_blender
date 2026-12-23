@@ -121,6 +121,11 @@ def main():
             settings.production_resolution_mm = .025
             assert not bpy.ops.mesh_repair.apply_tolerance.poll()
             settings.production_resolution_mm = .01
+            assert settings.extend_relief_base and addon._settings_dict(settings)["extend_relief_base"]
+            settings.extend_relief_base = False
+            assert not addon._settings_dict(settings)["extend_relief_base"]
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()
+            settings.extend_relief_base = True
             source.select_set(False)
             assert not bpy.ops.mesh_repair.apply_tolerance.poll()
             source.select_set(True)
@@ -181,6 +186,7 @@ def main():
     operators = [args[0] for name, args, _ in events if name == "operator"]
     assert operators[-1] == "mesh_repair.save_report"
     assert "production_resolution_mm" in [args[1] for name, args, _ in events if name == "prop"]
+    assert "extend_relief_base" in [args[1] for name, args, _ in events if name == "prop"]
     # Refuse a stale snapshot after manual geometry edits.
     result.data.vertices[0].co.x += 1
     try:

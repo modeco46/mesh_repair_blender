@@ -2,7 +2,7 @@ name: Publish release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "preview-*"]
 
 permissions:
   contents: write
@@ -13,19 +13,34 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Use the Windows ZIP tested in Blender for this commit
+        with:
+          fetch-depth: 2
+      - name: Use the Windows ZIP tested in Blender for this source tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $sha = git rev-parse HEAD
+          $preview = $env:GITHUB_REF_NAME.StartsWith('preview-')
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if ($preview) {
+            $version = $env:GITHUB_REF_NAME.Substring('preview-'.Length)
+            if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid preview version' }
+            # A publishing-only commit may tag the exact ZIP already tested
+            # on its parent. Never reuse it after any other file changed.
+            $changed = @(git diff --name-only HEAD~1 HEAD)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot compare release sources' }
+            if ($changed.Count -eq 1 -and $changed[0] -ceq '.github/workflows/release.yml') {
+              $sha = git rev-parse HEAD~1
+            }
+          }
           $run = gh run list --workflow check.yml --commit $sha --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId'
           if (-not $run) { throw 'No successful Windows package check for this commit' }
           gh run download $run --name mesh-repair-blender-windows-x64 --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Could not download the checked ZIP' }
-          $name = 'mesh-repair-blender-' + $env:GITHUB_REF_NAME.Substring(1) + '-windows-x64.zip'
+          $name = 'mesh-repair-blender-' + $version + '-windows-x64.zip'
           if (-not (Test-Path (Join-Path dist $name))) { throw 'Tag and checked package version do not match' }
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
-          prerelease: ${{ contains(fromJSON('["v1.4.0","v1.4.1","v1.5.2"]'), github.ref_name) }}
-          make_latest: ${{ !contains(fromJSON('["v1.4.0","v1.4.1","v1.5.2"]'), github.ref_name) }}
+          prerelease: ${{ startsWith(github.ref_name, 'preview-') || contains(fromJSON('["v1.4.0","v1.4.1","v1.5.2"]'), github.ref_name) }}
+          make_latest: ${{ !startsWith(github.ref_name, 'preview-') && !contains(fromJSON('["v1.4.0","v1.4.1","v1.5.2"]'), github.ref_name) }}

@@ -58,6 +58,18 @@ def main() -> None:
             archive.extractall(root)
         package = root / "mesh_repair_blender"
         check_cuda_architectures(next(package.rglob("MRCuda*.dll")))
+        # Isolate from the runner's site-packages. A missing native dependency
+        # would make all fast unions silently fall back to the exact backend.
+        subprocess.run([sys.executable, "-I", "-S", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import manifold3d as md
+left = md.Manifold.cube()
+right = left.translate((.5, 0, 0))
+union = md.Manifold.batch_boolean([left, right], md.OpType.Add)
+assert union.status() == md.Error.NoError and abs(union.volume()-1.5) < 1e-8
+print('MANIFOLD_BINARY_OK')
+""", str(package / "vendor")], check=True)
         worker = package / "worker.py"
         source = root / "source.stl"
         write_cube(source)

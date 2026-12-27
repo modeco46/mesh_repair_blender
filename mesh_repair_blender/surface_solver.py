@@ -7,6 +7,33 @@ import sys
 import os
 
 
+def manifold_union(vertices, faces, groups):
+    """Union of separately validated, consistently wound solids in double precision."""
+    import numpy as np
+    import manifold3d as md
+
+    if len(groups) != len(faces) or groups.min() < 0:
+        raise ValueError('invalid_solid_groups')
+    order = np.argsort(groups, kind='stable')
+    cuts = np.flatnonzero(np.diff(groups[order])) + 1
+    if not 1 <= len(cuts) < 128:
+        raise ValueError('unsupported_solid_count')
+    parts = []
+    for indices in np.split(order, cuts):
+        points, inverse = np.unique(faces[indices].ravel(), return_inverse=True)
+        body = md.Manifold(md.Mesh64(vert_properties=vertices[points],
+                                     tri_verts=inverse.reshape(-1, 3).astype(np.uint64),
+                                     face_id=indices.astype(np.uint64)))
+        if body.status() != md.Error.NoError or body.is_empty() or not body.volume() > 0:
+            raise ValueError('invalid_solid_operand')
+        parts.append(body)
+    result = md.Manifold.batch_boolean(parts, md.OpType.Add)
+    if result.status() != md.Error.NoError or result.is_empty():
+        raise ValueError('invalid_solid_union')
+    data = result.to_mesh64()
+    return data.vert_properties[:, :3], data.tri_verts, np.asarray(data.face_id, dtype=np.int64)
+
+
 def main(folder, operation):
     vendor = Path(__file__).resolve().parent / 'vendor'
     if vendor.is_dir():
@@ -15,14 +42,18 @@ def main(folder, operation):
     if os.name == 'nt' and (vendor/'bin').is_dir():
         dlls = os.add_dll_directory(str(vendor/'bin'))
     import numpy as np
-    from igl.copyleft import cgal
+    if operation != 'manifold':
+        from igl.copyleft import cgal
 
     vertices = np.load(folder / 'vertices.npy', allow_pickle=False)
     faces = np.load(folder / 'faces.npy', allow_pickle=False)
-    if operation == 'union':
-        empty_v = np.empty((0, 3), dtype=np.float64)
-        empty_f = np.empty((0, 3), dtype=np.int64)
-        points, triangles, origins = cgal.mesh_boolean(vertices, faces, empty_v, empty_f, 'union')
+    if operation in ('union', 'manifold'):
+        if operation == 'manifold':
+            points, triangles, origins = manifold_union(vertices, faces, np.load(folder/'groups.npy', allow_pickle=False))
+        else:
+            empty_v = np.empty((0, 3), dtype=np.float64)
+            empty_f = np.empty((0, 3), dtype=np.int64)
+            points, triangles, origins = cgal.mesh_boolean(vertices, faces, empty_v, empty_f, 'union')
         for name in ('interior_faces', 'trace_faces'):
             path = folder / (name+'.npy')
             if not path.exists():

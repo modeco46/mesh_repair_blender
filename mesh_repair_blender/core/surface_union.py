@@ -46,7 +46,7 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
         tracked = [(name, faces) for name, faces in [('interior_faces', interior_only_faces), ('trace_faces', trace_faces)]
                    if faces is not None and faces.any()]
         if tracked:
-            if operation != 'union':
+            if operation not in ('union', 'manifold'):
                 raise ValueError('Проверка внутренних заплаток требует объёмного Boolean Union.')
             mapping = mm.FaceMap()
             mesh.pack(mapping)
@@ -55,6 +55,14 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
                 np.save(root/(name+'.npy'), indices)
         else:
             mesh.pack()
+        if operation == 'manifold':
+            from .compute import component_ids
+            part = mm.MeshPart(mesh)
+            mapping, count = mm.MeshComponents.getAllComponentsMap(part)
+            if (not 2 <= count <= 128 or not mesh.topology.isClosed() or not mesh.topology.checkValidity()
+                    or mm.findSelfCollidingTriangles(part, outCollidingPairs=None, regionMap=mapping)):
+                raise ValueError('invalid_solid_groups')
+            np.save(root/'groups.npy', component_ids(mapping))
         np.save(root/'vertices.npy', mn.getNumpyVerts(mesh).astype(np.float64))
         np.save(root/'faces.npy', mn.getNumpyFaces(mesh.topology).astype(np.int64))
         del mesh
@@ -233,6 +241,131 @@ def _separate_rounded_contacts(mesh, candidate, remaining, affected, mm):
     raise ValueError('Сохранились совпадающие координаты при записи в STL.')
 
 
+def _fan_positions(site, local, vertices, mm, q):
+    """Try each vertex's own fan first, then adjacent float32 coordinates."""
+    from itertools import product
+    point = np.asarray(site, dtype=np.float32)
+    directions = []
+    for v in vertices:
+        neighbors = [list(local.destPnt(edge)) for edge in mm.orgRing(local.topology, v)]
+        offset = np.mean(neighbors, axis=0)-point
+        directions.append(offset/max(np.linalg.norm(offset), 1e-20))
+    for fraction in (.00025, .002, .006):
+        yield point + np.asarray(directions)*(fraction*q)
+    for direction in sorted(product((0., -1., 1.), repeat=3), key=lambda d: sum(map(abs, d))):
+        if not any(direction):
+            continue
+        delta = np.asarray(direction, dtype=np.float32)
+        for fraction in (0., .0005, .002):
+            positions = [point]
+            for _ in vertices[1:]:
+                v = positions[-1]
+                positions.append(np.nextafter(v, v+delta) if not fraction else v+fraction*q*delta)
+            yield positions
+
+
+def _separate_local_fans(mesh, contacts, mm, q, deadline):
+    """Solve each independent contact on a small copy. A proposal still needs
+    the global collision, winding, distance and STL round-trip checks below.
+    """
+    groups = {}
+    for v in contacts:
+        groups.setdefault(tuple(mesh.points[v]), []).append(v)
+    candidate = mm.Mesh(mesh)
+    for site, vertices in groups.items():
+        if not 2 <= len(vertices) <= 4:
+            return None
+        selected = mm.VertBitSet()
+        for v in vertices:
+            selected.autoResizeSet(v)
+        region = mm.getIncidentFaces(mesh.topology, selected)
+        mm.expand(mesh.topology, region, 1)
+        visited = 0
+
+        def add(face, ball):
+            nonlocal visited
+            visited += 1
+            region.autoResizeSet(face)
+            return mm.Processing.Continue if visited <= 2048 else mm.Processing.Stop
+
+        mm.findBoxedTrisInBall(mm.MeshPart(mesh), mm.Ball3f(mm.Vector3f(*site), (.04*q)**2), add)
+        if visited > 2048 or region.count() > 2048:
+            return None
+        mapping = mm.PartMapping()
+        origins = mm.VertMapOrHashMap.createMap()
+        mapping.tgt2srcVerts = origins
+        local = candidate.cloneRegion(region, False, mapping)
+        ids = {int(v): mm.VertId(i) for i, v in enumerate(origins.getMap())}
+        if any(int(v) not in ids for v in vertices):
+            return None
+        local_ids = [ids[int(v)] for v in vertices]
+        moved = mm.VertBitSet()
+        for v in local_ids:
+            moved.autoResizeSet(v)
+        incident = mm.getIncidentFaces(local.topology, moved)
+        trial = mm.Mesh(local)
+        for positions in _fan_positions(site, local, local_ids, mm, q):
+            if time.monotonic() >= deadline:
+                return None
+            for v, point in zip(local_ids, positions):
+                trial.points[v] = mm.Vector3f(*point)
+            if len({tuple(trial.points[v]) for v in local_ids}) != len(vertices):
+                continue
+            trial.invalidateCaches()
+            if (_contact_faces_preserved(local, trial, incident, mm)
+                    and not mm.findSelfCollidingTriangles(mm.MeshPart(trial), outCollidingPairs=None)):
+                for v, index in zip(vertices, local_ids):
+                    candidate.points[v] = trial.points[index]
+                break
+        else:
+            return None
+    candidate.invalidateCaches()
+    if mm.findCloseVertices(candidate, 0.).any() or mm.findSelfCollidingTriangles(mm.MeshPart(candidate), outCollidingPairs=None):
+        return None
+    return candidate
+
+
+def _relax_contacts(mesh, mm, contacts, settings, item, affected):
+    # Pull each coincident vertex into its own incident fan. Roll back
+    # only the moves whose faces collide; all other coordinates stay put.
+    candidate = mm.Mesh(mesh)
+    relax = mm.MeshRelaxParams()
+    relax.region, relax.iterations, relax.force = contacts, 1, .25
+    relax.limitNearInitial, relax.maxInitialDist = True, settings.quality_mm*.004
+    mm.relax(candidate, relax)
+    hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
+    if hits.count() > 64:
+        raise ValueError('Разведение контактов создало пересечения.')
+    if hits.count():
+        for v in mm.getIncidentVerts(candidate.topology, hits) & contacts:
+            candidate.points[v] = mesh.points[v]
+        candidate.invalidateCaches()
+    # Blender's STL importer welds every identical coordinate, even
+    # when MeshLib has inferred the original vertex fans on reload.
+    remaining = mm.findCloseVertices(candidate, 0.)
+    item['float32_adjustments'] = remaining.count()
+    if remaining.count() > 64:
+        raise ValueError('Осталось слишком много совпадающих вершин.')
+    if remaining.count():
+        moves = []
+        for v in remaining:
+            point = np.asarray(list(candidate.points[v]), dtype=np.float32)
+            center = np.mean([list(candidate.destPnt(edge)) for edge in mm.orgRing(candidate.topology, v)], axis=0)
+            toward = np.where(center > point, np.float32(np.inf),
+                              np.where(center < point, np.float32(-np.inf), point))
+            moves.append((v, mm.Vector3f(*np.nextafter(point, toward))))
+        for v, point in moves:
+            candidate.points[v] = point
+        candidate.invalidateCaches()
+        coincident = mm.findCloseVertices(candidate, 0.)
+        if coincident.count():
+            item['adjacent_float_vertices'] = coincident.count()
+            candidate = _separate_rounded_contacts(mesh, candidate, coincident, affected, mm)
+    if (hits.count() or remaining.count()) and mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)).count():
+        raise ValueError('Разведение контактов создало пересечения.')
+    return candidate
+
+
 def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, folder):
     """Keep indexed connectivity across STL export at zero-width Boolean contacts."""
     from .reduction import vertex_displacement_bound
@@ -250,44 +383,16 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             item['initial_stl_matches_indexed'], item['before_stl'] = _stl_connectivity(mesh, path, mm, info, shell_sizes)
             if count > 8192:
                 raise ValueError('Область соприкосновения слишком велика для локальной правки.')
-            # Pull each coincident vertex into its own incident fan. Roll back
-            # only the moves whose faces collide; all other coordinates stay put.
-            candidate = mm.Mesh(mesh)
-            relax = mm.MeshRelaxParams()
-            relax.region, relax.iterations, relax.force = contacts, 1, .25
-            relax.limitNearInitial, relax.maxInitialDist = True, settings.quality_mm*.004
-            mm.relax(candidate, relax)
-            hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
-            if hits.count() > 64:
-                raise ValueError('Разведение контактов создало пересечения.')
-            if hits.count():
-                for v in mm.getIncidentVerts(candidate.topology, hits) & contacts:
-                    candidate.points[v] = mesh.points[v]
-                candidate.invalidateCaches()
-            # Blender's STL importer welds every identical coordinate, even
-            # when MeshLib has inferred the original vertex fans on reload.
-            remaining = mm.findCloseVertices(candidate, 0.)
-            item['float32_adjustments'] = remaining.count()
-            if remaining.count() > 64:
-                raise ValueError('Осталось слишком много совпадающих вершин.')
             affected = mm.getIncidentFaces(mesh.topology, contacts)
-            if remaining.count():
-                moves = []
-                for v in remaining:
-                    point = np.asarray(list(candidate.points[v]), dtype=np.float32)
-                    center = np.mean([list(candidate.destPnt(edge)) for edge in mm.orgRing(candidate.topology, v)], axis=0)
-                    toward = np.where(center > point, np.float32(np.inf),
-                                      np.where(center < point, np.float32(-np.inf), point))
-                    moves.append((v, mm.Vector3f(*np.nextafter(point, toward))))
-                for v, point in moves:
-                    candidate.points[v] = point
-                candidate.invalidateCaches()
-                coincident = mm.findCloseVertices(candidate, 0.)
-                if coincident.count():
-                    item['adjacent_float_vertices'] = coincident.count()
-                    candidate = _separate_rounded_contacts(mesh, candidate, coincident, affected, mm)
-            if (hits.count() or remaining.count()) and mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate)).count():
-                raise ValueError('Разведение контактов создало пересечения.')
+            candidate = None
+            if count <= 64 and info['triangles'] >= 10000:
+                try:
+                    candidate = _separate_local_fans(mesh, contacts, mm, settings.quality_mm, time.monotonic()+3.)
+                except (RuntimeError, MemoryError, ValueError) as exc:
+                    item['local_screen_error'] = str(exc)
+                item['local_fans'] = candidate is not None
+            if candidate is None:
+                candidate = _relax_contacts(mesh, mm, contacts, settings, item, affected)
             proof = item['displacement'] = vertex_displacement_bound(mesh, candidate, settings.quality_mm*.01)
             if not proof['verified'] or not _contact_faces_preserved(mesh, candidate, affected, mm):
                 raise ValueError('Не подтверждены смещение и ориентация граней.')
@@ -515,6 +620,32 @@ def _repair_operand(part, mm, settings, tracker, report, operand, folder, deadli
         return candidate, info
 
 
+def _verified_overlap_volume(operand, after, original_volume, slack, audit):
+    """Only for a verified positive-winding arrangement of the unchanged operand."""
+    if (after['components'] != 1 or not operand.get('verified_seams') or
+            operand.get('conditioning_distance_mm') is not None):
+        return False
+    for attempt in operand.get('attempts', []):
+        seams = attempt.get('seams', {})
+        if (attempt.get('operation') != 'union' or not attempt.get('accepted') or
+                not seams.get('accepted') or not seams.get('surface', {}).get('accepted')):
+            continue
+        occupancy = seams.get('occupancy', {})
+        if occupancy.get('overlap_samples', 0) < 64:
+            continue
+        lost = original_volume - after['signed_volume_mm3']
+        estimate = occupancy['overlap_mm3']
+        error = 3*occupancy['overlap_std_error_mm3']
+        # Require significant double coverage and agreement with the
+        # independently measured loss, capped by the normal volume budget.
+        if not (0 < error < min(slack, estimate) and abs(lost-estimate) <= error):
+            continue
+        audit.update(volume_check='verified_winding_overlap', excess_volume_mm3=lost,
+                     measured_overlap_mm3=estimate, overlap_limit_mm3=error)
+        return True
+    return False
+
+
 def _verify_overlap(union, hull, raw_hull, mm, original_volume, slack, q, audit, *,
                     repaired_seams=False, acceleration=None, deadline=math.inf):
     """Cross-check two definitions of the solid before discounting multiply covered volume."""
@@ -620,7 +751,10 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, *, supported_rims=False):
     from .engine import DENSE_MESH_FACES, Progress, clean_json, valid
     started = time.monotonic()
-    seconds = min(settings.union_max_seconds, 60.) if info['components'] == 1 else settings.union_max_seconds
+    # Allow a large arrangement to finish verifying an already constructed
+    # solid. A second full arrangement still shares the same job deadline.
+    single_budget = 120. if info['triangles'] >= 250000 else 60.
+    seconds = min(settings.union_max_seconds, single_budget) if info['components'] == 1 else settings.union_max_seconds
     deadline = started + seconds
     item = report['surface_union'] = {'accepted': False, 'components': info['components'], 'attempts': [],
                                       'operands': [], 'time_budget_seconds': seconds, 'acceleration': report['acceleration']}
@@ -630,6 +764,20 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
         return None, None
     tracker.update(32, 'Проверка отдельных тел')
     single = info['components'] == 1
+    if (single and not settings.strict_tolerance and not supported_rims and
+            256 < (info.get('self_intersecting_faces') or 0) <= 50000 and info['triangles'] < DENSE_MESH_FACES):
+        from .surface_recovery import repair_fine_contacts
+        contacts = item['fine_contacts'] = {'accepted': False}
+        try:
+            hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh))
+            fine = repair_fine_contacts(mesh, hits, mm, settings, tracker, report, deadline, contacts)
+            if fine is not None:
+                item.update(accepted=True, method='verified_seams', elapsed_seconds=time.monotonic()-started)
+                report['algorithm'] = 'surface_solid_union'
+                tracker.checkpoint({'surface_union': clean_json(item)})
+                return fine
+        except (ValueError, RuntimeError, MemoryError, TimeoutError) as exc:
+            contacts['reason'] = str(exc)
     regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
     if source is not None and report.get('orientation', {}).get('method') == 'shared_sheets':
@@ -742,6 +890,9 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 bounds = [part.volume() if op.get('verified_seams') else vol
                           for part, op, vol in zip(parts, item['operands'], volumes)]
             slack = max(5e-5*sum(bounds), mesh.area()*settings.quality_mm)
+            if (single and route == 'repair_operands' and not settings.strict_tolerance
+                    and valid(after) and after['signed_volume_mm3'] < volumes[0]-slack):
+                verified_overlap = _verified_overlap_volume(item['operands'][0], after, volumes[0], slack, attempt)
             if raw_hull is not None and after['signed_volume_mm3'] < volumes[0]-slack:
                 # Signed volume counts a self-overlap twice. Cross-check the
                 # positive-winding union against the normal outer hull fallback.

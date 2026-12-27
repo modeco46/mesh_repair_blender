@@ -17,10 +17,26 @@ def finite_vertices(verts):
         raise ValueError(f'В координатах сетки обнаружены NaN/inf: {count} вершин. Исправьте координаты в исходном файле.')
 
 
-def clean_triangles(verts, faces):
+def unique_rows(rows):
+    """Exact lexicographic grouping of finite XYZ or triangle triples.
+
+    Sort native numeric keys instead of comparing Python record fields. Keep
+    the first occurrence (including signed zero), as in unique(axis=0).
+    """
+    order = np.lexsort(rows.T[::-1])
+    arranged = rows[order]
+    start = np.ones(len(order), dtype=bool)
+    start[1:] = np.any(arranged[1:] != arranged[:-1], axis=1)
+    indices = np.flatnonzero(start)
+    inverse = np.empty(len(order), dtype=np.int32)
+    inverse[order] = np.cumsum(start, dtype=np.int32)-1
+    return arranged[start], order[indices], inverse, np.diff(np.r_[indices, len(order)])
+
+
+def clean_triangles(verts, faces, *, grouped=None):
     """Weld exact coordinates, then remove null and repeated triangles before building adjacency."""
     finite_vertices(verts)
-    unique, inverse = np.unique(verts, axis=0, return_inverse=True)
+    unique, _, inverse, _ = grouped if grouped is not None else unique_rows(verts)
     welded = inverse.reshape(-1)[faces].astype(np.int32)
     keep = np.empty(len(welded), dtype=bool)
     for start in range(0, len(welded), 65536):
@@ -72,7 +88,10 @@ def edge_pairs(faces, nv):
     count = np.diff(np.r_[first, len(order)])
     pairs = first[count == 2]
     x, y = order[pairs], order[pairs + 1]
-    return x, y, a[x] == a[y], order[first[count != 2]], count
+    # All fans incident to a non-manifold edge are open, not just the
+    # first fan. Reuse the sorted incidence list for this classification.
+    boundary = order[np.repeat(count != 2, count)] if count.max() > 2 else order[first[count == 1]]
+    return x, y, a[x] == a[y], boundary, count
 
 
 def orient_consistently(verts, faces):
@@ -99,14 +118,6 @@ def orient_consistently(verts, faces):
     unoriented[labels[conflict]] = True
     closed[unoriented] = False
     closed[labels[boundary % n]] = False
-    # An ambiguous edge can involve more than the first face: mark all touched
-    # components open, so volume is never used to orient a non-manifold component.
-    if np.any(edge_counts > 2):
-        all_a = faces.T.reshape(-1)
-        all_b = faces[:, [1, 2, 0]].T.reshape(-1)
-        keys = np.minimum(all_a, all_b).astype(np.int64)*len(verts) + np.maximum(all_a, all_b)
-        _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-        closed[labels[np.flatnonzero(counts[inv] != 2) % n]] = False
     out = faces.copy()
     out[flip] = out[flip][:, [0, 2, 1]]
     volume = np.zeros(ncomp)
@@ -229,10 +240,13 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
     boundary = _boundary(mesh)
     progress(.05)
     sheets = {}
+    grouped = None
     if sheet_settings is not None:
         from .sheets import separate
         try:
-            recovered = separate(mesh, mm, sheet_settings.quality_mm, sheet_settings.remove_small_shells, sheets)
+            grouped = unique_rows(verts)
+            recovered = separate(mesh, mm, sheet_settings.quality_mm, sheet_settings.remove_small_shells, sheets,
+                                 grouped=grouped)
         except (RuntimeError, ValueError, MemoryError) as exc:
             sheets['reason'] = str(exc)
             recovered = None
@@ -247,6 +261,7 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
         after = sheets.get('bodies', before)
         progress(1)
         return mesh, {'accepted': True, 'method': 'shared_sheets' if sheets.get('accepted') else 'closed_indexed_bodies',
+                      'unchanged': not sheets.get('accepted') and not flipped,
                       'shared_sheets': sheets, 'partial': False,
                       'conflicting_faces': 0, 'unoriented_components': 0, 'unoriented_component_faces': [],
                       'disoriented_edges': 0, 'components': after, 'closed_components': after,
@@ -255,7 +270,29 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
                       'removed_degenerate_faces': 0, 'removed_duplicate_faces': 0,
                       'approximate_weld_mm': weld_tolerance, 'approximate_weld_united_vertices': 0,
                       'elapsed_seconds': time.monotonic()-started}
-    verts, faces, degenerate, duplicates = clean_triangles(verts, faces)
+    # The halfedge representation already gives opposite directions at
+    # every interior edge. For a unique, closed fan there is no parity
+    # graph to solve. Coincident vertices, zero-area triangles, duplicate
+    # faces and multiple edges must still go through reconstruction.
+    if (before == 1 and not boundary[0] and mesh.topology.checkValidity()
+            and not mm.hasMultipleEdges(mesh.topology)
+            and not mm.findInnerVertsOfDegree(mesh.topology, 2).any()
+            and not mm.findDegenerateFaces(mm.MeshPart(mesh)).any()
+            and not mm.findCloseVertices(mesh, 0.).any()):
+        flipped = int(mesh.volume() < 0)
+        if flipped:
+            mesh.topology.flipOrientation()
+        progress(1)
+        return mesh, {'accepted': True, 'method': 'closed_indexed_body', 'unchanged': not flipped,
+                      'partial': False, 'conflicting_faces': 0, 'unoriented_components': 0,
+                      'unoriented_component_faces': [], 'disoriented_edges': 0, 'components': 1,
+                      'closed_components': 1, 'open_components': 0, 'nonmanifold_edges': 0,
+                      'negative_closed_components': flipped, 'components_before': 1, 'components_after': 1,
+                      'closed_after': True, 'removed_degenerate_faces': 0, 'removed_duplicate_faces': 0,
+                      'approximate_weld_mm': weld_tolerance, 'approximate_weld_united_vertices': 0,
+                      'elapsed_seconds': time.monotonic()-started}
+    verts, faces, degenerate, duplicates = clean_triangles(verts, faces, grouped=grouped)
+    del grouped
     fins = 0
     if fin_tolerance and boundary[0] and mm.hasMultipleEdges(mesh.topology):
         count = len(faces)
@@ -308,11 +345,13 @@ def prepare_orientation(mesh, mm, progress=lambda value: None, weld_tolerance=0,
                             if vanished:
                                 report['collapsed_by_weld'] = vanished
                         mesh = welded
+                        original = False
                         report['approximate_weld_followup'] = followup
                 report['approximate_weld_removed_faces'] = count_before-mesh.topology.numValidFaces()
             report['components_after'] = mm.MeshComponents.getNumComponents(mm.MeshPart(mesh))
             report['closed_after'] = mesh.topology.isClosed()
     progress(1)
+    report['unchanged'] = original and not report.get('negative_closed_components') and report['accepted']
     report['elapsed_seconds'] = time.monotonic() - started
     return mesh, report
 

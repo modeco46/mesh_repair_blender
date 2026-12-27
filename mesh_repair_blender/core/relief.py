@@ -474,6 +474,14 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             except (ValueError, RuntimeError) as exc:
                 if time.monotonic() >= deadline:
                     raise
+                if audit.get('manifold_groups'):
+                    # Retry the same operands and the very same caps with
+                    # the exact arrangement before moving any support plane.
+                    cap_cache['manifold_rejection'] = str(exc)[:160]
+                    audit.clear()
+                    audit.update(accepted=False, details=[], group_sizes=group_sizes,
+                                 manifold_rejection=cap_cache['manifold_rejection'])
+                    continue
                 adjusted = None
                 if not shifted and isinstance(exc, _UnresolvedSeam):
                     adjusted = separate_contact_backs(bodies, labels, exc.sites, settings.quality_mm, mm)
@@ -624,6 +632,17 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
         tracker.update(32, 'Объединение тел с закрытым основанием')
         surfaces = []
         for part, size, hidden, traced in zip(operands, group_sizes, hidden_faces, traced_faces):
+            if (size > 1 and part.topology.numValidFaces() >= 5000 and not traced.any()
+                    and not settings.strict_tolerance and not supports and 'manifold_rejection' not in cap_cache):
+                try:
+                    fast, _ = _arrangement(part, 'manifold', mm, folder, min(deadline, time.monotonic()+8.),
+                                           interior_only_faces=hidden)
+                except (RuntimeError, ValueError, OSError, MemoryError, subprocess.TimeoutExpired) as exc:
+                    audit['manifold_rejection'] = str(exc)[:160]
+                else:
+                    audit['manifold_groups'] = audit.get('manifold_groups', 0) + 1
+                    surfaces.append(fast)
+                    continue
             if traced.any():
                 part, exposed = _arrangement(part, 'union', mm, folder, deadline,
                                              interior_only_faces=hidden, trace_faces=traced)
@@ -679,6 +698,10 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
             raise _UnresolvedSeam(np.unique(np.vstack((triangles.reshape(-1, 3), triangles.mean(axis=1))), axis=0))
         raise ValueError('Объединение оснований не прошло проверку замкнутости и пересечений.')
     if overlaps:
+        if audit.get('manifold_groups'):
+            from .transfer import indexable
+            if not indexable(result, mm):
+                raise ValueError('После быстрого объединения остались кратные рёбра.')
         slack = 5e-5*sum(volumes)
         if not max(volumes)-slack <= after['signed_volume_mm3'] <= sum(volumes)+slack:
             raise ValueError('Объём результата расходится с объёмами тел.')
@@ -686,9 +709,12 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
             audit['fidelity'] = surface_fidelity(assembly, result, mm, settings.quality_mm, report['acceleration'])
         if not audit['fidelity']['accepted']:
             raise ValueError('Объединение рельефа вышло за допуск.')
-        report['surface_union'] = {'accepted': True, 'method': 'relief_winding_union', 'components': n}
+        report['surface_union'] = {'accepted': True, 'method': 'relief_manifold_union' if audit.get('manifold_groups')
+                                   else 'relief_winding_union', 'components': n}
     report['algorithm'] = 'surface_solid_union' if overlaps else 'surface_repair' if n == 1 else 'closed_components_preserved'
     audit.update(accepted=True, method='cgal_winding_union' if overlaps else 'independent_backs')
+    if audit.get('manifold_groups'):
+        audit['method'] = 'manifold_union' if audit['manifold_groups'] == sum(s > 1 for s in group_sizes) else 'mixed_union'
     if inherited:
         audit.update(requires_surface_repair=True, inherited_intersecting_faces=after['self_intersecting_faces'])
     if audit['interior_only_triangles']:

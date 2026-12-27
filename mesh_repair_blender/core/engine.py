@@ -41,11 +41,14 @@ class Settings:
     accurate_winding_max_seconds: float = 0.0
     # A one-run request from the costly-fallback button, also available to CLI callers.
     request_voxel_fallback: bool = False
+    voxel_policy: str = 'auto'  # standalone callers retain their established grid budgets
     voxelize_capped_relief: bool = False   # Rebuild the verified back on the freshly exported selection for this retry.
     production_resolution_mm: float = .01   # Used only for Check and the voxel cost estimate.
     extend_relief_base: bool = True
 
     def validate(self):
+        if self.voxel_policy not in ('auto', 'off', 'manual'):
+            raise ValueError('Неизвестный режим воксельного ремонта.')
         if not math.isfinite(self.production_resolution_mm) or self.production_resolution_mm < 0:
             raise ValueError('Разрешение производства должно быть конечным и неотрицательным.')
         if not math.isfinite(self.quality_mm) or not .001 <= self.quality_mm <= .5:
@@ -440,6 +443,8 @@ def _surface_rejection(report):
             return f'Локальная правка оставила пересекающиеся грани ({residual}).'
     attempts = report.get('surface_union', {}).get('attempts', [])
     if attempts and attempts[-1].get('reason'):
+        if 'timed out' in attempts[-1]['reason'] or attempts[-1]['reason'].startswith('Command '):
+            return 'Точный решатель не завершил построение поверхности.'
         return ' '.join(attempts[-1]['reason'].split())[:160]
     holes = report.get('hole_filling', {}).get('holes_after', 0)
     return f'Остались открытые контуры ({holes}).' if holes else 'Быстрый ремонт не прошёл проверку.'
@@ -491,7 +496,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
     # Closing a large back can succeed even when a fold elsewhere on the same
     # solid cannot be repaired within q. Keep that last-resort decision visible.
     capped_back = closed and report.get('rim_capping', {}).get('wide_relief_back', False)
-    if costly_closed or extreme_open or wide_open or capped_back:
+    if settings.voxel_policy == 'manual' or costly_closed or extreme_open or wide_open or capped_back:
         budget = report['voxel_preflight'] = {'grid_cells': cells, 'estimated_surface_faces': estimated_faces,
                                                'input_triangles': input_faces,
                                                'wide_open_rim': wide_open,
@@ -500,7 +505,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         if not settings.request_voxel_fallback:
             budget['surface_reason'] = _surface_rejection(report)
             timing = preflight_duration(mesh, mm, settings.quality_mm, cells, estimated_faces, closed,
-                                        None if closed or settings.disable_cuda else cuda_module())
+                                        None if closed or settings.disable_cuda else cuda_module(),
+                                        measured_only=settings.voxel_policy == 'manual')
             budget['timing'] = timing
             report['voxel_estimate'].update(estimated_seconds=timing['estimated_seconds'], method=timing['method'])
             message = duration_text(timing['estimated_seconds'])
@@ -1080,6 +1086,16 @@ def repair_reconstruction_intersections(mesh, info, mm, settings, tracker, repor
     def assess(candidate, attempt):
         nonlocal best, best_info, best_collisions
         candidate.invalidateCaches()
+        if attempt['method'] in ('bounded_relax', 'boolean_seam_relax'):
+            from .collisions import moved_face_conflicts
+            affected = mm.getIncidentFaces(best.topology, region)
+            hits = moved_face_conflicts(best, candidate, affected, mm, known=best_collisions)
+            if hits is not None and (attempt['method'] == 'boolean_seam_relax' or
+                                     hits.count() >= best_info['self_intersecting_faces']):
+                attempt.update(local_collision_lower_bound=hits.count(), reason=(
+                    'remaining_boolean_contacts' if attempt['method'] == 'boolean_seam_relax'
+                    else 'no_local_improvement'))
+                return False
         collisions = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
         after = attempt['after'] = dict(topology_info(candidate, mm), self_intersecting_faces=collisions.count())
         if not after['closed'] or not after['topology_valid'] or not after['triangles']:
@@ -1339,6 +1355,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                            if backing.get('accepted') and d.get('verify_base') and 'wall_recovery' in d), default=0.)
     if protected_bound:
         summary['protected_wall_bound_mm'] = protected_bound
+    distance_cache = None
+    if not dense and not settings.strict_tolerance and report.get('acceleration', {}).get('cuda_available'):
+        distance_cache = {'acceleration': report['acceleration'], 'quality': settings.quality_mm}
 
     def propose(factor, phase, base=None, *, protect_contacts=False):
         nonlocal shellwise, prepared
@@ -1405,7 +1424,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                 verification = check['verification'] = {'verified': False, 'mode': 'measured_not_proven',
                     'reference': 'repaired_mesh_before_simplification',
                     'method': 'bidirectional_vertices_to_surface'}
-                deviation = rd.measured_distance(exported, candidate, mm, verification)
+                deviation = rd.measured_distance(exported, candidate, mm, verification, None, distance_cache)
                 verification['max_deviation_mm'] = deviation
                 compact = info['triangles'] <= OUTPUT_FACE_BUDGET
                 compact_saved = compact_base or (last_valid is not None and last_valid[1]['triangles'] <= OUTPUT_FACE_BUDGET)
@@ -1458,6 +1477,11 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             # retains safe intermediate QEM passes against the same reference.
             per_pass = original['components'] == 1 and not shellwise and not dense
             options = {'checkpoint': checkpoint} if per_pass else {}
+            deferred = []
+            if (per_pass and not settings.strict_tolerance and settings.simplify_curved
+                    and phase == 'search' and original['triangles'] >= 5000
+                    and report.get('algorithm') in {'surface_repair', 'solid_union', 'surface_solid_union'}):
+                options['deferred'] = deferred
             if dense:
                 options['single_pass'] = True
             if phase == 'budget_endpoints':
@@ -1481,6 +1505,16 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                     'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'closed_components_preserved'}, **options)
             if not item['checkpoints']:
                 checkpoint(candidate, stages)
+            if deferred:
+                item['deferred_passes'] = len(deferred)
+                # No earlier stage gets a fresh error budget. The same
+                # checkpoint measures each one against the original body.
+                while deferred and last_valid is None:
+                    previous, passes = deferred.pop()
+                    previous.pack()
+                    checkpoint(previous, passes)
+                item['skipped_checks'] = len(deferred)
+                deferred.clear()
             if not item['checkpoints']:
                 item.update(reason='no_reducible_edges', stages=stages)
             elif last_valid is None:
@@ -1774,7 +1808,10 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
             'reference': 'repaired_mesh_before_simplification',
             'method': 'bidirectional_vertices_to_surface'}
         from .local_tolerance import LOCAL_FACTOR, accept_measured
-        measured = rd.measured_distance(reference, candidate, mm, proof, LOCAL_FACTOR*settings.quality_mm)
+        cache = None if settings.strict_tolerance else dict(
+            acceleration=report.get('acceleration', {'cuda_disabled': True}),
+            quality=settings.quality_mm, endpoint_pass=True)
+        measured = rd.measured_distance(reference, candidate, mm, proof, LOCAL_FACTOR*settings.quality_mm, cache)
         proof['max_deviation_mm'] = measured
         compact_saved = current is not reference and before['triangles'] <= OUTPUT_FACE_BUDGET
         previous = report.get('simplification', {})
@@ -2000,7 +2037,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.7',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.8',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2032,8 +2069,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                         'non_finite_vertices': 0}
     if skipped.value:
         report['warnings'].append(f'Загрузчик пропустил непригодные грани: {skipped.value}. Проверьте форму результата.')
-    # Keep the loaded source for final one-way deviation, not just the preconditioned mesh.
-    reference = mm.Mesh(mesh)
+    # prepare_orientation works on a copy. Retain the loaded source and its
+    # native AABB tree for every subsequent check against the input.
+    reference = mesh
     # The STL reader splits vertex fans at shared edges. Try to recover
     # the original solids before deduplication or filling their apparent rims.
     try_sheets = (duplicated.value and not settings.strict_tolerance
@@ -2074,7 +2112,10 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             report['tolerance_advice'] = priced_advice(checked_advice, settings.quality_mm)
     before['disoriented_edges'] = orientation['disoriented_edges']
     before['skipped_faces'], before['non_finite_vertices'] = skipped.value, 0
-    info = topology_info(mesh, mm)
+    reuse_source = not dense_input and orientation.get('unchanged', False)
+    info = ({key: before[key] for key in ('vertices', 'triangles', 'closed', 'topology_valid',
+                                        'boundary_loops', 'components', 'signed_volume_mm3')}
+            if reuse_source else topology_info(mesh, mm))
     report['prepared'] = info
     tracker.checkpoint({'before': before, 'prepared': info})
     emit(f"После согласования: треугольников {info['triangles']:,}; оболочек {info['components']}; дыр {info['boundary_loops']}.")
@@ -2102,7 +2143,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if relief is None and defer_patches and info['boundary_loops'] and before['self_intersecting_faces'] > local_limit:
         # The original and the oriented/welded work mesh can differ. Decide
         # from actual prepared geometry; still try local repair after safe caps.
-        prepared_hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh)).count()
+        prepared_hits = (before['self_intersecting_faces'] if reuse_source else
+                         mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh)).count())
         info['self_intersecting_faces'] = prepared_hits
         defer_patches = prepared_hits <= local_limit
     if relief is None:
@@ -2156,7 +2198,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                                   'reason': 'dense_mesh_to_voxels' if needs_voxels else 'valid_surface'}
         repaired = after = None
     else:
-        info = diagnostics(mesh, mm)
+        # Hole filling is copy-on-write. Reuse the completed global test
+        # only when no edit was accepted on this exact native snapshot.
+        if mesh is before_holes and (reuse_source or 'self_intersecting_faces' in info):
+            info = dict(info, self_intersecting_faces=before['self_intersecting_faces'] if reuse_source
+                        else info['self_intersecting_faces'], collision_check='unchanged_surface')
+        else:
+            info = diagnostics(mesh, mm)
         if (info['closed'] and info['self_intersecting_faces']
                 and not hole_report['pending_local_fix']):
             repaired = after = None
@@ -2244,7 +2292,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 repaired, after = many_shell_union(mesh, info, mm, settings, tracker, report, emit)
         # A high-density single body can already be cheaper to remesh at q
         # than to intersect every source triangle. Keep that bounded path.
-        compact_grid = (dense_input and info['components'] == 1
+        compact_grid = (settings.voxel_policy == 'auto' and not surface_only and dense_input and info['components'] == 1
             and math.prod(_grid_dimensions(mesh.computeBoundingBox().size(), settings.quality_mm)) <= DENSE_WINDING_VOXEL_LIMIT
             and 2*mesh.area()/settings.quality_mm**2 <= info['triangles'])
         if compact_grid:
@@ -2272,8 +2320,10 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if repaired is None:
         if not info['closed'] and hole_report['holes_after']:
             report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
-        if surface_only:
-            raise SurfaceUnavailable(_surface_rejection(report))
+        if surface_only or (settings.voxel_policy == 'off' and not settings.request_voxel_fallback):
+            reason = _surface_rejection(report)
+            report.update(algorithm='surface_routes_exhausted', algorithm_reason=reason, voxel_passes=[])
+            raise SurfaceUnavailable(reason)
         center = mesh.computeBoundingBox().center()
         centered = mm.Mesh(mesh)
         centered.transform(mm.AffineXf3f.translation(-center))
@@ -2310,6 +2360,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         reason = 'Самопересечения устранены локально методом CutAndFill, без вокселизации модели.'
     elif report.get('surface_recovery', {}).get('accepted'):
         reason = 'Стыки восстановлены по исходным оболочкам. Форма и объём проверены после объединения.'
+    elif report.get('surface_union', {}).get('fine_contacts', {}).get('accepted'):
+        reason = 'Исправлены мелкие складки. Проверены замкнутость, объём и расстояния до исходной поверхности.'
     elif report['algorithm'] == 'surface_solid_union':
         reason = 'Повреждённые оболочки обработаны поверхностным решателем. Объединение проверено по исходной форме.'
     elif report['algorithm'] == 'grouped_solid_union':
@@ -2518,18 +2570,26 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     # Blender's on-demand colour map reads the source and indexed vertices.
     # Only a standalone export needs the separate source-distance sidecar.
     map_tmp = folder/'deviation.npz' if array_output is None else None
+    # Plane statistics use the same ordered source points and final face
+    # indices. Retain just the nearest face IDs, including CUDA results.
+    nearest = None
     t = time.monotonic()
     try:
         if final_measurement is not None and array_output is not None:
             report['source_deviation'] = final_measurement
         else:
+            if (exported.topology.numValidFaces() <= 250_000 and
+                    exported.topology.faceSize() == exported.topology.numValidFaces() and
+                    reference.topology.numValidVerts() <= 2_000_000):
+                nearest = np.empty(reference.topology.numValidVerts(), dtype=np.int32)
             report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
                 map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
                 allow_local=not settings.strict_tolerance and final_measurement is None,
-                collapsed_by_weld=orientation.get('collapsed_by_weld', ()))
+                collapsed_by_weld=orientation.get('collapsed_by_weld', ()), nearest=nearest)
             if final_measurement is not None and report['source_deviation']['vertices_over_quality']:
                 raise RuntimeError('После записи STL превышен допуск исходной поверхности.')
     except (RuntimeError, MemoryError) as exc:
+        nearest = None
         if array_output is None:
             raise  # CLI explicitly requested a sidecar together with the STL.
         report['source_deviation'] = {'mode': 'unavailable', 'max_deviation_mm': None,
@@ -2541,7 +2601,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     from .planes import triangle_distribution
     tracker.update(99, 'Где остались треугольники')
     try:
-        report['triangle_distribution'] = triangle_distribution(reference, exported, mm, settings.quality_mm)
+        report['triangle_distribution'] = triangle_distribution(reference, exported, mm, settings.quality_mm,
+                                                                 nearest=nearest)
     except (RuntimeError, MemoryError) as exc:
         report['warnings'].append(f'Не удалось рассчитать статистику плоскостей: {exc}')
     deviation = report['source_deviation']['max_deviation_mm']

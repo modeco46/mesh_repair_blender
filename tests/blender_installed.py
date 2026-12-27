@@ -68,8 +68,11 @@ def check_large_repair(addon):
     bpy.context.scene.mesh_repair_settings.quality_mm = .01  # Exercise a manual override.
     print("INSTALLED_DENSE_ADVICE", hint["status"], hint["reason"], hint["surface_mm"],
           hint["elapsed_seconds"], checked["elapsed_seconds"])
-    assert bpy.ops.mesh_repair.repair_selected("INVOKE_DEFAULT") == {"RUNNING_MODAL"}
+    # Exercise the explicit volume backend independently of surface routing.
+    bpy.context.scene.mesh_repair_settings.offer_voxels = True
+    assert bpy.ops.mesh_repair.repair_selected("INVOKE_DEFAULT", request_voxels=True) == {"RUNNING_MODAL"}
     runtime, report = finish(addon, addon._ACTIVE, timeout=420)
+    bpy.context.scene.mesh_repair_settings.offer_voxels = False
     assert runtime.stage == 'Готово', report.get('error', runtime.message)
     assert report['before']['triangles'] == 2_159_998
     assert report['algorithm'] == 'closed_openvdb_level_set', report['voxel_passes']
@@ -131,8 +134,10 @@ def check_open_relief(addon):
     bpy.ops.object.select_all(action='DESELECT')
     source.select_set(True)
     bpy.context.scene.mesh_repair_settings.quality_mm = .02
-    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    bpy.context.scene.mesh_repair_settings.offer_voxels = True
+    assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
     runtime, report = finish(addon, addon._ACTIVE, timeout=420)
+    bpy.context.scene.mesh_repair_settings.offer_voxels = False
     assert runtime.stage == 'Готово', report.get('error', runtime.message)
     strategy = report['boundary_band']
     assert strategy['accepted'] and strategy['method'] == 'oriented_scan', strategy
@@ -315,11 +320,14 @@ def check_single_shell(addon):
                     local_fix_fraction=0, voxel_max_cells=64)
     addon._settings_dict = low_budget
     try:
+        settings = bpy.context.scene.mesh_repair_settings
+        assert not settings.offer_voxels and settings_dict(settings)['voxel_policy'] == 'off'
+        settings.offer_voxels = True
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
         runtime, paused = finish(addon, addon._ACTIVE)
         assert paused['status'] == 'voxel_fallback_available' and not paused['voxel_passes']
-        assert runtime.voxel_retry_available and runtime.message.startswith('Примерно ') and not source.hide_get()
-        assert paused['voxel_estimate']['estimated_seconds'] > 0 and 'ячеек' not in runtime.message
+        assert runtime.voxel_retry_available and runtime.message == 'Время заранее неизвестно' and not source.hide_get()
+        assert paused['voxel_estimate']['estimated_seconds'] is None
         hint = paused['tolerance_advice']
         assert addon._current_advice(bpy.context) == hint and hint['current']['voxel_ratio'] > 0
         assert hint['preflight_faces'] == paused['voxel_preflight']['estimated_surface_faces']
@@ -335,6 +343,7 @@ def check_single_shell(addon):
         print('INSTALLED_VOXEL_FALLBACK_BUTTON_OK', resumed['after']['triangles'])
     finally:
         addon._settings_dict = settings_dict
+        settings.offer_voxels = False
 
 
 def check_sloping_relief(addon):
@@ -462,7 +471,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.7" and report["engine_revision"] == "blender-1.9.7"
+    assert report["blender_addon_version"] == "1.9.8" and report["engine_revision"] == "blender-1.9.8"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

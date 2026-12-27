@@ -154,7 +154,37 @@ def _solid_components(mesh, mm, settings):
     return mesh.cloneRegion(keep)
 
 
-def _sample_surface(source, target, mm, q, acceleration, exterior, deadline, defects=None):
+def changed_faces(source, result):
+    """Omit only identical triangles. Matching individual corners is insufficient."""
+    from meshlib import mrmeshnumpy as mn
+    from .compute import coincident_indices
+    meshes = source, result
+    sizes = [m.topology.numValidFaces() for m in meshes]
+    if (min(sizes) < 10000 or max(sizes) > min(2_000_000, 3*min(sizes)) or
+            any(m.topology.faceSize() != count or m.topology.numValidVerts() != len(m.points.vec_)
+                for m, count in zip(meshes, sizes))):
+        return None, None
+    target = mn.getNumpyVerts(result)
+    if not 0 < len(target) < 2**21:
+        return None, None
+    mapping = coincident_indices(mn.getNumpyVerts(source), target)
+    if np.count_nonzero(mapping >= 0) < len(mapping)//8:
+        return None, None
+    # Three 21-bit IDs fit exactly. Orientation is checked separately by
+    # the topology and occupancy tests. Here only geometric distance matters.
+    def codes(faces):
+        i, j, k = np.sort(faces, axis=1).astype(np.int64).T
+        return (i << 42) | (j << 21) | k
+
+    a = codes(mapping[mn.getNumpyFaces(source.topology)])
+    b = codes(mn.getNumpyFaces(result.topology))
+    _, ia, ib = np.intersect1d(a, b, return_indices=True)
+    left, right = (np.ones(size, dtype=bool) for size in sizes)
+    left[ia] = right[ib] = False
+    return left, right
+
+
+def _sample_surface(source, target, mm, q, acceleration, exterior, deadline, defects=None, changed=None):
     from meshlib import mrmeshnumpy as mn
     if source.topology.faceSize() != source.topology.numValidFaces():
         source = mm.Mesh(source)
@@ -168,6 +198,10 @@ def _sample_surface(source, target, mm, q, acceleration, exterior, deadline, def
         boundary = np.zeros(len(f), dtype=bool)
         bd = np.asarray(mn.getNumpyBitSet(source.topology.findBdFaces()), dtype=bool)
         boundary[:min(len(f), len(bd))] = bd[:len(f)]
+    if changed is not None:
+        f = f[changed]
+        if boundary is not None:
+            boundary = boundary[changed]
     maximum = 0.
     for start in range(0, len(f), 32768):
         check_deadline(deadline)
@@ -195,8 +229,11 @@ def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.i
     """Check both directions at vertices, edge midpoints and face centers."""
     audit['accepted'] = False
     check_deadline(deadline)
-    # source_deviation packs its input. Preserve IDs of the original mesh.
-    source = mm.Mesh(source)
+    # Reuse the native AABB tree through multiple fitting rounds.
+    # Only a sparse mesh with unused points needs a private packed copy.
+    if source.topology.numValidVerts() != len(source.points.vec_):
+        source = mm.Mesh(source)
+        source.pack()
     measured = audit['vertices'] = su.surface_fidelity(source, candidate, mm, q, acceleration)
     if not measured['accepted']:
         if defects is not None:
@@ -205,10 +242,13 @@ def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.i
             elif measured['exterior_over_tolerance']:
                 vertex_outliers(source, candidate, mm, q, acceleration, deadline, defects, True)
         return False
-    for name, first, second, exterior in [('result_to_input_mm', candidate, source, False),
-                                           ('exterior_to_result_mm', source, candidate, True)]:
+    source_faces, candidate_faces = changed_faces(source, candidate)
+    if source_faces is not None:
+        audit['identical_faces'] = int(len(source_faces)-np.count_nonzero(source_faces))
+    for name, first, second, exterior, changed in [('result_to_input_mm', candidate, source, False, candidate_faces),
+                                                   ('exterior_to_result_mm', source, candidate, True, source_faces)]:
         bad = set() if defects is not None else None
-        audit[name] = _sample_surface(first, second, mm, q, acceleration, exterior, deadline, bad)
+        audit[name] = _sample_surface(first, second, mm, q, acceleration, exterior, deadline, bad, changed)
         if not audit[name] <= q:
             if defects is not None and audit[name] <= 2*q and len(bad) <= MAX_SAMPLES:
                 defects.extend((p, exterior) for p in sorted(bad))
@@ -230,11 +270,18 @@ def check_occupancy(closed, result, mm, q, audit, deadline=math.inf):
         w = np.fromiter(values, dtype=np.float32, count=len(points))
         if not np.isfinite(w).all():
             raise ValueError('Ошибка проверки внутреннего объёма.')
-        return w > .5
+        return w
 
-    occupied = inside(closed)
-    different = points[occupied != inside(result)]
+    winding = inside(closed)
+    occupied = winding > .5
+    different = points[occupied != (inside(result) > .5)]
     audit.update(samples=len(points), inside=int(occupied.sum()), disagreements=len(different))
+    # Integrate extra winding independently of the Boolean result. A folded
+    # input counts the intersection volume more than once in mesh.volume().
+    extra = np.rint(winding.astype(float))-occupied
+    box_volume = math.prod(box.size())
+    audit.update(overlap_samples=int((extra > 0).sum()), overlap_mm3=float(extra.mean()*box_volume),
+                 overlap_std_error_mm3=float(extra.std()*box_volume/math.sqrt(len(extra))))
     if len(different):
         # Close to a surface the sign can change legitimately. Resolve other
         # disagreements with the exact ray-crossing rule instead of fast winding.
@@ -290,6 +337,72 @@ def _cut_contacts(mesh, mm, hits, expand, movement):
     mm.SelfIntersections.fix(trial, params)
     trial.pack()
     return trial
+
+
+def repair_fine_contacts(mesh, hits, mm, settings, tracker, report, deadline, audit):
+    """Resolve numerous sub-tolerance folds without arranging the entire solid."""
+    from .engine import diagnostics, valid
+    from .transfer import indexable
+    q = settings.quality_mm
+    count, area = hits.count(), mesh.area(hits)
+    audit.update(accepted=False, contacts=count, area_mm2=area)
+    if not 0 < area <= min(mesh.area()*.01, count*q*q):
+        audit['reason'] = 'broad_contacts'
+        return None
+    tracker.update(34, 'Очистка мелких складок')
+    check_deadline(deadline)
+    trial = mm.Mesh(mesh)
+    region = mm.FaceBitSet(hits)
+    mm.expand(trial.topology, region, 1)
+    params = mm.DecimateSettings()
+    params.region, params.maxError, params.tinyEdgeLength = region, .18*q, .45*q
+    params.optimizeVertexPos, params.maxAngleChange = False, -1
+    params.angleWeightedDistToPlane, params.stabilizer = True, 1e-6
+    mm.decimateMesh(trial, params)
+    trial.pack()
+    hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(trial))
+    audit['remaining'] = [hits.count()]
+    if hits.count() > count//2:
+        audit['reason'] = 'insufficient_reduction'
+        return None
+    for step in range(8):
+        if not hits.any():
+            break
+        check_deadline(deadline)
+        tracker.update(35 + step, 'Локальное закрытие складок')
+        candidate = _cut_contacts(trial, mm, hits, int(step >= 2), q*(.15 if not step else .06))
+        remaining = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
+        audit['remaining'].append(remaining.count())
+        if remaining.count() >= hits.count():
+            break
+        trial, hits = candidate, remaining
+    if settings.remove_small_shells:
+        # Cutting a folded strip may detach tiny double-sided fans. Only a
+        # single input body enters this path, and every removed face is still
+        # part of the source-side shape check.
+        from .inspection import small_shell_faces
+        components = mm.MeshComponents.getNumComponents(mm.MeshPart(trial))
+        if 1 < components and components*((trial.topology.faceSize()+7)//8) <= 128*1024**2:
+            islands = small_shell_faces(trial, mm)
+            if 0 < islands.count() < trial.topology.numValidFaces():
+                audit['detached_faces'] = islands.count()
+                trial = trial.cloneRegion(trial.topology.getValidFaces()-islands)
+    after = diagnostics(trial, mm)
+    audit['final_intersecting_faces'] = after['self_intersecting_faces']
+    if (not valid(after) or after['components'] != 1 or not indexable(trial, mm)
+            or abs(after['signed_volume_mm3']-mesh.volume()) > q*mesh.area()):
+        audit['reason'] = 'topology_or_volume'
+        return None
+    tracker.update(50, 'Контроль формы после исправления складок')
+    if not check_surface(mesh, trial, mm, q, report['acceleration'], audit.setdefault('surface', {}), deadline):
+        audit['reason'] = 'shape_changed'
+        return None
+    if not check_occupancy(mesh, trial, mm, q, audit.setdefault('occupancy', {}), deadline):
+        audit['reason'] = 'occupancy_changed'
+        return None
+    check_deadline(deadline)
+    audit['accepted'] = True
+    return trial, after
 
 
 def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit, *, initial_collisions=None):

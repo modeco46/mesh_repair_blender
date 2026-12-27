@@ -1,7 +1,7 @@
 """Chunked source-vertex distances, full sidecar map and compact JSON hotspots."""
 import time
 import numpy as np
-from .compute import Projector
+from .compute import Projector, unmatched_vertices
 from .reduction import projection_arrays
 
 
@@ -42,22 +42,31 @@ def inside_flags(vertices, distances, target, mm, quality_mm):
 
 def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None,
                      progress=lambda value: None, emit=lambda text: None, *, allow_local=False,
-                     collapsed_by_weld=()):
+                     collapsed_by_weld=(), nearest=None):
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
-    source.pack()
+    if source.topology.numValidVerts() != len(source.points.vec_):
+        source.pack()
     vertices = mn.getNumpyVerts(source)
-    distances = np.empty(len(vertices), dtype=np.float32)
-    projector = Projector(target, mm, acceleration, emit)
-    for start in range(0, len(vertices), 131072):
-        points = mn.fromNumpyArray(np.ascontiguousarray(vertices[start:start+131072], dtype=np.float32))
+    distances = np.zeros(len(vertices), dtype=np.float32)
+    unmatched = unmatched_vertices(vertices, target, nearest=nearest)
+    total = len(vertices) if unmatched is None else len(unmatched)
+    if total:
+        projector = Projector(target, mm, acceleration, emit)
+    for start in range(0, total, 131072):
+        block = slice(start, start+131072) if unmatched is None else unmatched[start:start+131072]
+        points = mn.fromNumpyArray(np.ascontiguousarray(vertices[block], dtype=np.float32))
         projections = mm.std_vector_MeshProjectionResult()
         projector.findProjections(projections, points, None, None, float(np.finfo(np.float32).max), 0)
         ids, squared = projection_arrays(projections, mm)
-        if len(squared) != len(vertices[start:start+131072]) or (ids < 0).any() or not np.isfinite(squared).all():
+        if len(squared) != len(points) or (ids < 0).any() or not np.isfinite(squared).all():
             raise RuntimeError('Не удалось вычислить карту отклонения: отсутствует проекция на поверхность.')
-        distances[start:start+len(squared)] = np.sqrt(np.maximum(squared, 0))
-        progress((start+len(squared))/len(vertices))
+        distances[block] = np.sqrt(np.maximum(squared, 0))
+        if nearest is not None:
+            nearest[block] = ids
+        progress((start+len(squared))/total)
+    if not total:
+        progress(1.)
     threshold = quality_mm
     inside = inside_flags(vertices, distances, target, mm, quality_mm)
     classified = True
@@ -75,6 +84,7 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
     except OSError as exc:
         error = str(exc)
     result = {'heatmap_error': error, 'mode': 'measured_not_proven', 'direction': 'source_vertices_to_result_surface',
+            'exact_vertex_matches': len(vertices)-total,
             'max_deviation_mm': float(outer.max()), 'max_deviation_all_mm': float(distances.max()),
             'warning_threshold_mm': threshold, 'interior_classified': classified,
             'interior_vertices': int(inside.sum()),

@@ -87,7 +87,7 @@ def _protect_contacts(part, points, frozen, mm, q):
 
 def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve_planar_corners=False,
                       checkpoint=None, prepared=None, endpoint_only=False, single_pass=False, frozen_points=None,
-                      target_faces=None, protect_contacts=False):
+                      target_faces=None, protect_contacts=False, deferred=None):
     from meshlib import mrmeshnumpy as mn
     prepared = prepare_reduction(mesh, mm) if prepared is None else prepared
     if prepared['candidate'] is None:
@@ -204,7 +204,15 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
                        'angle_weighted_metric': True, 'protected_components': protected_count,
                        'includes_planar_surfaces': kind == 'curved',
                        'feature_policy': 'ridge_corners' if kind == 'coplanar' else 'surface_tolerance'})
-        if checkpoint is not None:
+        stop = candidate.topology.numValidFaces() > before * .97
+        if stop:
+            stages[-1]['stop_reason'] = 'removed_less_than_three_percent'
+        if (deferred is not None and (not index or deferred) and index+1 < len(requested) and not stop
+                and candidate.topology.numValidFaces() <= min(250000, stages[0]['before'] * .65)):
+            # Strong first collapse: preserve an independent fallback, and
+            # test the most compact pass first. No unverified mesh escapes.
+            deferred.append((mm.Mesh(candidate), list(stages)))
+        elif checkpoint is not None:
             # A retained snapshot must not share subsequent native mutations.
             snapshot = mm.Mesh(candidate)
             if protected is not None:
@@ -212,8 +220,7 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
             snapshot.pack()
             if not checkpoint(snapshot, list(stages)):
                 break
-        if candidate.topology.numValidFaces() > before * .97:
-            stages[-1]['stop_reason'] = 'removed_less_than_three_percent'
+        if stop:
             break
     if protected is not None:
         candidate.addMesh(protected)
@@ -693,7 +700,50 @@ def projection_arrays(projections, mm):
         raise ProjectionLayoutError(message) from exc
 
 
-def measured_distance(reference, candidate, mm, measurements=None, cutoff=None):
+def _project_max(source, target, mm, cache, reuse):
+    """Compute one directed maximum. The cache belongs to a single QEM search."""
+    from meshlib import mrmeshnumpy as mn
+    from .compute import unmatched_vertices
+    count = source.topology.numValidVerts()
+    if count < 10000 or count != len(source.points.vec_):
+        return None
+    report = cache['acceleration']
+    gpu = report.get('cuda_available') and not report.get('projection_fallback')
+    if not gpu and (not cache.get('endpoint_pass') or target.topology.numValidVerts() < count//2):
+        return None
+    vertices = mn.getNumpyVerts(source)
+    if cache.get('endpoint_pass'):
+        unseen = unmatched_vertices(vertices, target)
+        if unseen is not None and len(unseen) < count*.75:
+            vertices = vertices[unseen]
+        elif not gpu:
+            return None
+    if not len(vertices):
+        return 0.
+    projector = cache.get('reference') if reuse else None
+    if projector is None or projector.mesh is not target:
+        projector = Projector(target, mm, report)
+        if reuse:
+            cache['reference'] = projector
+    peak = 0.
+    for start in range(0, len(vertices), 131072):
+        batch = mn.fromNumpyArray(np.ascontiguousarray(vertices[start:start+131072], dtype=np.float32))
+        projections = mm.std_vector_MeshProjectionResult()
+        projector.findProjections(projections, batch, None, None, float(np.finfo(np.float32).max), 0)
+        faces, squared = projection_arrays(projections, mm)
+        if (len(faces) != len(batch) or (faces < 0).any() or (squared < 0).any()
+                or not np.isfinite(squared).all()):
+            return None
+        peak = max(peak, float(squared.max()))
+    if projector.gpu:
+        # CPU resolves decisions close to the target or either tolerance limit.
+        ratio = math.sqrt(peak)/cache['quality']
+        if any(abs(ratio - band) < .025 for band in (.95, 1., 1.12)):
+            return None
+    return peak
+
+
+def measured_distance(reference, candidate, mm, measurements=None, cutoff=None, cache=None):
     """Measure both vertex-to-surface directions, or establish that a candidate already fails."""
     a, b = mm.MeshPart(reference), mm.MeshPart(candidate)
     cap_sq = float(np.finfo(np.float32).max)
@@ -704,7 +754,16 @@ def measured_distance(reference, candidate, mm, measurements=None, cutoff=None):
             measurements['measurement_cap_mm'] = math.sqrt(cap_sq)
     largest = 0.
     for name, target, source in (('result_to_source_mm', a, b), ('source_to_result_mm', b, a)):
-        squared = mm.findMaxDistanceSqOneWay(target, source, None, cap_sq)
+        squared = None
+        if cache is not None:
+            try:
+                forward = target is a
+                squared = _project_max(candidate if forward else reference, reference if forward else candidate,
+                                       mm, cache, forward)
+            except (MemoryError, RuntimeError, ValueError, TypeError):
+                pass
+        if squared is None:
+            squared = mm.findMaxDistanceSqOneWay(target, source, None, cap_sq)
         if not math.isfinite(squared) or squared < 0:
             return math.inf
         distance = math.sqrt(squared)

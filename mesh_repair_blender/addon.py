@@ -45,7 +45,7 @@ def _selection_key(context):
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
             settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
             settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda,
-            settings.extend_relief_base)
+            settings.extend_relief_base, settings.offer_voxels)
 
 
 def _current_advice(context):
@@ -111,6 +111,11 @@ class MeshRepairSettings(PropertyGroup):
     restore_sharp_edges: BoolProperty(name="Восстанавливать острые рёбра", default=False)
     remove_small_shells: BoolProperty(name="Удалять оболочки < 50 граней", default=True)
     disable_cuda: BoolProperty(name="Без CUDA", default=False)
+    offer_voxels: BoolProperty(
+        name="Предлагать воксельный ремонт", default=False, update=_quality_changed,
+        description="Если поверхность исправить не удалось, оценить воксельный расчёт. "
+                    "Для запуска потребуется отдельное нажатие",
+    )
     hide_sources: BoolProperty(name="Скрыть исходники после ремонта", default=True)
     temp_directory: StringProperty(
         name="Временная папка", subtype="DIR_PATH", default="",
@@ -167,7 +172,8 @@ def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
         "disable_cuda": settings.disable_cuda,
-        "request_voxel_fallback": request_voxels,
+        "request_voxel_fallback": request_voxels and settings.offer_voxels,
+        "voxel_policy": "manual" if settings.offer_voxels else "off",
         "temp_directory": "",
     }
 
@@ -872,7 +878,7 @@ def _draw_advice(box, context, width):
             sign = {"below": "< ", "above": "> "}.get(threshold["bound"], "≈ ")
             _metric(box, "Порог 90 %", sign + mm(threshold["mm"]))
         ratio = metrics["voxel_ratio"]
-        if ratio is not None:
+        if ratio is not None and settings.offer_voxels:
             _metric(box, "Воксели / QEM", "< 1×" if ratio < 1 else f"≈ {ratio:,.0f}×".replace(",", " "))
         if metrics["below_useful_range"]:
             note("Для упрощения допуск излишне мал")
@@ -1023,6 +1029,7 @@ class MESHREPAIR_PT_panel(Panel):
             advanced.prop(settings, "weld_close_vertices")
             advanced.prop(settings, "remove_small_shells")
             advanced.prop(settings, "disable_cuda")
+            advanced.prop(settings, "offer_voxels")
             advanced.prop(settings, "hide_sources")
             advanced.label(text="Временная папка")
             advanced.prop(settings, "temp_directory", text="")

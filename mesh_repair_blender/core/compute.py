@@ -24,6 +24,51 @@ def cpu_count():
         return max(1, os.cpu_count() or 1)
 
 
+def coincident_indices(vertices, points):
+    """Target vertex IDs, or -1. The numeric key is only a lookup hint."""
+    def keys(xyz):
+        x, y, z = np.ascontiguousarray(xyz, np.float32).view(np.uint32).astype(np.uint64).T
+        return (x*73856093) ^ (y*19349663) ^ (z*83492791)
+
+    target_keys = keys(points)
+    order = np.argsort(target_keys, kind='stable')
+    indices = order[np.searchsorted(target_keys[order], keys(vertices)).clip(max=len(points)-1)]
+    indices[np.any(vertices != points[indices], axis=1)] = -1
+    return indices
+
+
+def unmatched_vertices(vertices, target, *, nearest=None):
+    """Skip exact vertex matches only. A key collision costs a normal projection.
+
+    MeshLib vertices are float32 even when returned in a float64 NumPy
+    array. Check all three original values for equality, never just a key.
+    Use only packed geometry with an actual incident face for every match.
+    """
+    from meshlib import mrmeshnumpy as mn
+    n = target.topology.numValidVerts()
+    if (not 10000 <= len(vertices) <= 2_000_000 or not len(vertices)//3 <= n <= 2_000_000
+            or n != len(target.points.vec_) or target.topology.faceSize() != target.topology.numValidFaces()):
+        return None
+    points = mn.getNumpyVerts(target)
+    faces = mn.getNumpyFaces(target.topology)
+    if not len(faces):
+        return None
+
+    indices = coincident_indices(vertices, points)
+    same = indices >= 0
+    if not same.any():
+        return None
+    incident = np.full(n, -1, dtype=np.int32)
+    ids = np.arange(len(faces), dtype=np.int32)
+    for column in faces.T:
+        incident[column] = ids
+    found = incident[indices]
+    same &= found >= 0
+    if nearest is not None:
+        nearest[same] = found[same]
+    return np.flatnonzero(~same)
+
+
 def _probe_projection(cuda):
     """Launch a real kernel and compare known squared distances, once per worker."""
     from meshlib import mrmeshpy as mm, mrmeshnumpy as mn

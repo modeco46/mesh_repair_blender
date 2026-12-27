@@ -60,18 +60,17 @@ def _layers(faces, vertices, audit):
     return membership[labels]
 
 
-def separate(mesh, mm, quality, remove_small, audit):
+def separate(mesh, mm, quality, remove_small, audit, *, grouped=None):
     from meshlib import mrmeshnumpy as mn
-    from .orientation import orient_closed_components
-    coords = mn.getNumpyVerts(mesh)
-    vertices, inverse = np.unique(coords, axis=0, return_inverse=True)
-    if len(vertices) == len(coords):
+    from .orientation import orient_closed_components, unique_rows
+    vertices, _, inverse, _ = grouped if grouped is not None else unique_rows(mn.getNumpyVerts(mesh))
+    if len(vertices) == len(inverse):
         return None
     mapped = inverse.ravel()[mn.getNumpyFaces(mesh.topology)].astype(np.int32)
     keys = np.sort(mapped, axis=1)
     if np.any(keys[:, :2] == keys[:, 1:]):
         return None
-    _, idx, inverse, copies = np.unique(keys, axis=0, return_index=True, return_inverse=True, return_counts=True)
+    _, idx, inverse, copies = unique_rows(keys)
     if copies.max() > 2:
         return None
     faces = mapped[idx]

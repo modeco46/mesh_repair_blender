@@ -147,7 +147,12 @@ def _fit(source, mesh, defects, mm, q, deadline, audit):
         affected = mm.getIncidentFaces(mesh.topology, moved)
         if affected.count() > 16384:
             break
-        conflicts = mm.findSelfCollidingTrianglesBS(mm.MeshPart(trial))
+        from .collisions import moved_face_conflicts
+        conflicts = moved_face_conflicts(mesh, trial, affected, mm)
+        if conflicts is None:
+            conflicts = mm.findSelfCollidingTrianglesBS(mm.MeshPart(trial))
+        else:
+            audit['local_rejections'] = audit.get('local_rejections', 0) + 1
         for f in affected:
             old, new = mesh.dirDblArea(f), trial.dirDblArea(f)
             if (old.lengthSq() > 0 and mm.dot(old, new) <= 0) or (old.lengthSq() == 0 and new.lengthSq() == 0):

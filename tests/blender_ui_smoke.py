@@ -173,7 +173,9 @@ def main():
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
             assert not any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
             labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
-            assert {"Грани после QEM", "Порог 90 %", "Воксели / QEM"} <= set(labels)
+            assert {"Грани после QEM", "Порог 90 %"} <= set(labels)
+            assert not settings.offer_voxels and "Воксели / QEM" not in labels
+            assert not addon._settings_dict(settings, request_voxels=True)["request_voxel_fallback"]
             initial = addon.current_metrics(hint, settings.quality_mm)
             settings.quality_mm = .001
             assert addon._current_advice(context) is hint
@@ -250,6 +252,7 @@ def main():
     assert operators[-1] == "mesh_repair.save_report"
     assert "production_resolution_mm" in [args[1] for name, args, _ in events if name == "prop"]
     assert "extend_relief_base" in [args[1] for name, args, _ in events if name == "prop"]
+    assert "offer_voxels" in [args[1] for name, args, _ in events if name == "prop"]
     # Refuse a stale snapshot after manual geometry edits.
     result.data.vertices[0].co.x += 1
     try:

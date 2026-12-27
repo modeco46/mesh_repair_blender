@@ -18,13 +18,19 @@ def wide_open_rim(mesh, mm, quality):
     return False
 
 
-def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda):
+def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda, *, measured_only=False):
     from .winding import winding_slabs
     started = time.monotonic()
     # A dense field visits the entire box. A closed CPU band mostly scales
     # with surface area. Include marching cubes and assembly in both cases.
     seconds = max(1., faces/200_000 + cells/(90_000_000 if closed or cuda else 8_000_000))
     result = {'method': 'grid_and_surface_throughput', 'estimated_seconds': seconds}
+    if measured_only:
+        # A tiny dense winding probe cannot time a closed level set, a
+        # different backend or a many-billion-cell streamed reconstruction.
+        result = {'method': 'no_representative_probe', 'estimated_seconds': None}
+        if closed or cells > 64*220_000:
+            return result
     if cells < 150_000 or mesh.topology.numValidFaces() >= 750_000:
         return result
     extent = list(mesh.computeBoundingBox().size())
@@ -45,6 +51,8 @@ def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda):
             sample = winding_slabs(mesh, mm, field, probe, metrics.update, deadline=started+1.5)
             samples.append((count, sample.topology.numValidFaces(), metrics))
         count, triangles, metrics = samples[-1]
+        if measured_only and (cells > 64*count or faces > 64*triangles or time.monotonic()-started > 1.5):
+            return result
         if triangles >= 16 and metrics['field_seconds'] > 0 and metrics['marching_cubes_seconds'] > 0:
             small_cells, small_faces, small = samples[0]
 
@@ -73,6 +81,8 @@ def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda):
 
 
 def duration_text(seconds):
+    if seconds is None:
+        return 'Время заранее неизвестно'
     # Give a range: coarse sampling cannot predict every subsequent narrow-band choice.
     if seconds < 90:
         scale, unit = 1, 'с'

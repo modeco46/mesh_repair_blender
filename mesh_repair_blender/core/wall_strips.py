@@ -99,10 +99,11 @@ def recover_strips(part, mm, quality, acceleration, *, plane=None):
     """Discard only redundant triangles proved close to retained walls, never the front."""
     from meshlib import mrmeshnumpy as mn
     from .layered_relief import check_exposed_join
+    from .orientation import unique_rows
 
     if part.topology.isClosed():
         return
-    vertices, inverse, counts = np.unique(mn.getNumpyVerts(part), axis=0, return_inverse=True, return_counts=True)
+    vertices, _, inverse, counts = unique_rows(mn.getNumpyVerts(part))
     if counts.max() == 1 and not plane:
         return
     raw = mn.getNumpyFaces(part.topology)

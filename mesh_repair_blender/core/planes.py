@@ -3,11 +3,13 @@ import time
 import numpy as np
 
 
-def triangle_distribution(reference, result, mm, tolerance, angle_deg=8., minimum_area=3., sample_limit=250_000):
+def triangle_distribution(reference, result, mm, tolerance, angle_deg=8., minimum_area=3., sample_limit=250_000,
+                          *, nearest=None):
     from meshlib import mrmeshnumpy as mn
     from .reduction import projection_arrays
     started = time.monotonic()
-    result.pack()
+    if nearest is None:
+        result.pack()
     verts = mn.getNumpyVerts(result)
     faces = mn.getNumpyFaces(result.topology)
     total_triangles = len(faces)
@@ -23,7 +25,8 @@ def triangle_distribution(reference, result, mm, tolerance, angle_deg=8., minimu
     centers = triangles.mean(axis=1)
     # Quantization supplies at most 64 dominant seeds. Every actual assignment
     # uses the exact angular criterion, not the quantized bins.
-    bins, inverse = np.unique(np.rint(normals/.1).astype(np.int16), axis=0, return_inverse=True)
+    from .orientation import unique_rows
+    bins, _, inverse, _ = unique_rows(np.rint(normals/.1).astype(np.int16))
     weights = np.bincount(inverse, weights=areas)
     assigned = np.full(len(faces), -1, dtype=np.int32)
     groups = []
@@ -58,16 +61,21 @@ def triangle_distribution(reference, result, mm, tolerance, angle_deg=8., minimu
     if groups and not sampled:
         # One native projector for all original vertices. Nearest result faces
         # identify the corresponding original region without axis assumptions.
-        projector = mm.PointsToMeshProjector()
-        projector.updateMeshData(result)
         original = mn.getNumpyVerts(reference)
+        if nearest is None or len(nearest) != len(original):
+            nearest = None
+            projector = mm.PointsToMeshProjector()
+            projector.updateMeshData(result)
         distances = [[] for _ in groups]
         for start in range(0, len(original), 131072):
             batch = original[start:start+131072]
-            projections = mm.std_vector_MeshProjectionResult()
-            projector.findProjections(projections, mn.fromNumpyArray(batch), None, None,
-                                      float(np.finfo(np.float32).max), 0)
-            face_ids, _ = projection_arrays(projections, mm)
+            if nearest is None:
+                projections = mm.std_vector_MeshProjectionResult()
+                projector.findProjections(projections, mn.fromNumpyArray(batch), None, None,
+                                          float(np.finfo(np.float32).max), 0)
+                face_ids, _ = projection_arrays(projections, mm)
+            else:
+                face_ids = nearest[start:start+len(batch)]
             valid = (face_ids >= 0) & (face_ids < len(assigned))
             labels = np.full(len(batch), -1, np.int32)
             labels[valid] = assigned[face_ids[valid]]
@@ -88,6 +96,7 @@ def triangle_distribution(reference, result, mm, tolerance, angle_deg=8., minimu
     planar = int(round(np.count_nonzero(assigned >= 0)*sample_weight))
     return {'method': 'dominant_normal_clusters_and_nearest_source_vertices', 'angle_deg': angle_deg,
             'minimum_area_mm2': minimum_area, 'planes': groups, 'total_triangles': total_triangles,
+            'reused_projections': nearest is not None and bool(groups) and not sampled,
             'sampled': sampled, 'analyzed_triangles': len(faces), 'counts_are_estimates': sampled,
             'source_residuals_available': not sampled,
             'large_planes_triangles': planar, 'other_triangles': total_triangles-planar,

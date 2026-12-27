@@ -2,6 +2,31 @@
 import numpy as np
 
 
+def moved_face_conflicts(before, candidate, affected, mm, *, known=None):
+    """Screen a vertex-only edit against the old BVH. Never certify a clear mesh.
+
+    Every stationary triangle still has its old bounds. Include the moved
+    faces explicitly (their old bounds may be far away), and any pre-existing
+    collisions. Both meshes have the same face and vertex IDs by construction.
+    A miss or unsupported region always requests a global check.
+    """
+    if not 0 < affected.count() <= 512 or before.topology.numValidFaces() < 10000:
+        return None
+    try:
+        triangles = np.array([[list(candidate.points[v]) for v in candidate.topology.getTriVerts(f)]
+                              for f in affected], dtype=np.float64)
+        region = patch_neighbours(before, triangles, mm.FaceBitSet(), mm)
+        if region is None:
+            return None
+        region |= affected
+        if known is not None:
+            region |= known
+        hits = region_collisions(candidate, region, mm)
+        return hits if hits is not None and hits.any() else None
+    except (RuntimeError, MemoryError, ValueError, OverflowError):
+        return None
+
+
 def region_collisions(mesh, region, mm):
     """Return hits in original face IDs, or None if a compact copy is unsuitable."""
     count = region.count()

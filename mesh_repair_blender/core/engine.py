@@ -1976,8 +1976,9 @@ def _revert_adaptive_reduction(report, baseline, reason):
         if report.get(name, {}).get('accepted'):
             report[name].update(accepted=False, reason=reason, after=baseline['triangles'])
     union = report.get('surface_union', {})
-    if union.get('stl_contacts', {}).get('accepted'):
-        union['stl_contacts'].update(accepted=False, reason=reason)
+    contacts = report.get('surface_union', report).get('stl_contacts', {})
+    if contacts.get('accepted'):
+        contacts.update(accepted=False, reason=reason)
     if 'retriangulated_collinear_faces' in union:
         union['retriangulated_collinear_faces'] = 0
 
@@ -2028,7 +2029,7 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
             report['planar_finish'].update(accepted=False, after=restored['triangles'],
                                           reason='export_validation_failed')
         elif stage == 'stl_contacts':
-            report['surface_union']['stl_contacts'].update(accepted=False, reason='export_validation_failed')
+            report.get('surface_union', report)['stl_contacts'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'collinear_seams':
             report['surface_union']['retriangulated_collinear_faces'] = 0
         elif stage == 'exterior_recovery':
@@ -2498,7 +2499,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 if report.get(name, {}).get('accepted'):
                     report[name].update(accepted=False, reason='union_exterior_tolerance', after=after['triangles'])
             emit('Сохранена проверенная сетка до упрощения по допуску наружной поверхности.')
-    if report['algorithm'] == 'surface_solid_union' and not settings.strict_tolerance:
+    # STL has no vertex indices. Even a direct Boolean or a repaired
+    # single shell can contain distinct fans at one float32 coordinate.
+    if not settings.strict_tolerance and not report.get('voxel_passes'):
         from .surface_union import stabilize_stl_contacts
         contact_base, contact_info = final, report['after']
         union_source = backing_reference if backing_reference is not None else reference

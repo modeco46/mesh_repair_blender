@@ -155,3 +155,64 @@ def test_huge_volume_has_no_forecast_from_tiny_probe():
     timing = voxel_estimate.preflight_duration(None, mm, .002, 22_000_000_000, 60_000_000,
                                                False, None, measured_only=True)
     assert timing['estimated_seconds'] is None
+
+
+def test_direct_boolean_separates_contact_before_indexed_delivery(tmp_path, monkeypatch):
+    """Even when the fast union succeeds, the STL importer will weld identical positions."""
+    def pair(offset):
+        body = cube(0)
+        other = cube(1 + offset)
+        other.transform(mm.AffineXf3f.translation(mm.Vector3f(0, 1, 0)))
+        body.addMesh(other)
+        return body
+
+    path = tmp_path/'separate.stl'
+    mm.saveMesh(pair(.00001), path)
+    # Simulate two disjoint indexed fans rounded onto a common edge.
+    monkeypatch.setattr(engine, 'union_small', lambda *a, **kw: pair(0.))
+    output = tmp_path/'vertices.npy', tmp_path/'faces.npy'
+    result = engine.run(path, settings=engine.Settings(.005, disable_cuda=True, voxel_policy='off'),
+                        array_output=output, work_dir=tmp_path/'job')
+    assert result['algorithm'] == 'solid_union'
+    assert result['stl_contacts']['accepted'] and result['stl_contacts']['coincident_vertices'] == 4
+    vertices = np.load(output[0])
+    assert len(np.unique(vertices, axis=0)) == len(vertices) == 16
+    assert result['after']['components'] == 2 and result['source_deviation']['vertices_over_quality'] == 0
+
+
+def test_shorter_contact_move_restarts_from_original(tmp_path, monkeypatch):
+    left = cube(0.)
+    right = cube(1.)
+    right.transform(mm.AffineXf3f.translation(mm.Vector3f(0, 1, 0)))
+    left.addMesh(right)
+    info = engine.diagnostics(left, mm)
+    native = mm.relax
+    trials = []
+
+    def small_only(mesh, params):
+        trials.append(params.maxInitialDist)
+        if len(trials) > 1:
+            assert mm.findCloseVertices(mesh, 0.).count() == 4
+            native(mesh, params)
+
+    monkeypatch.setattr(mm, 'relax', small_only)
+    report = {'acceleration': {'cuda_disabled': True}, 'warnings': []}
+    result, _ = surface_union.stabilize_stl_contacts(
+        left, left, info, mm, engine.Settings(.005), engine.Progress(lambda _: None), report, tmp_path)
+    assert len(trials) == 2 and trials[1] < trials[0]
+    assert report['stl_contacts']['accepted'] and report['stl_contacts']['reduced_relaxation']
+    assert not mm.findCloseVertices(result, 0.).any() and mm.findCloseVertices(left, 0.).count() == 4
+
+
+def test_union_checks_the_changed_tip_even_with_many_exact_matches(monkeypatch):
+    mesh = mm.makeUVSphere(1., 120, 120)
+    mesh.pack()
+    trial = mm.Mesh(mesh)
+    tip = int(np.argmax(mn.getNumpyVerts(mesh)[:, 2]))
+    trial.points[mm.VertId(tip)] = mm.Vector3f(0., 0., 1.01)
+    trial.invalidateCaches()
+    expected = np.sqrt(mm.findMaxDistanceSqOneWay(mm.MeshPart(mesh), mm.MeshPart(trial)))
+    monkeypatch.setattr(mm, 'findMaxDistanceSqOneWay', lambda *a: pytest.fail('repeated full projection'))
+    measured = surface_union.surface_fidelity(mesh, trial, mm, .002, {'cuda_disabled': True})
+    assert not measured['accepted']
+    assert measured['result_to_operands_mm'] == pytest.approx(expected, abs=1e-7)

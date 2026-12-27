@@ -82,7 +82,11 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
 
 def surface_fidelity(source, candidate, mm, quality, acceleration):
     from .deviation import source_deviation
-    reverse = math.sqrt(mm.findMaxDistanceSqOneWay(mm.MeshPart(source), mm.MeshPart(candidate)))
+    from .reduction import one_way_distance_sq
+    # A Boolean usually leaves most input triangles intact. Matched vertices
+    # are already on the target. Project every other vertex, including seams.
+    cache = dict(quality=quality, acceleration=acceleration if acceleration is not None else {}, endpoint_pass=True)
+    reverse = math.sqrt(one_way_distance_sq(candidate, source, mm, cache=cache))
     measured = source_deviation(source, candidate, mm, quality, None, acceleration)
     return {'result_to_operands_mm': reverse, 'exterior_to_result_mm': measured['max_deviation_mm'],
             'exterior_over_tolerance': measured['vertices_over_quality'],
@@ -347,6 +351,16 @@ def _relax_contacts(mesh, mm, contacts, settings, item, affected):
     if remaining.count() > 64:
         raise ValueError('Осталось слишком много совпадающих вершин.')
     if remaining.count():
+        # Moving one fan too far can cross its neighbour at a thin seam.
+        # Retry from the unchanged mesh, keeping adjacent sites in sync.
+        trial = mm.Mesh(mesh)
+        relax.maxInitialDist = settings.quality_mm*.001
+        mm.relax(trial, relax)
+        if (not mm.findCloseVertices(trial, 0.).any()
+                and _contact_faces_preserved(mesh, trial, affected, mm)
+                and not mm.findSelfCollidingTriangles(mm.MeshPart(trial), outCollidingPairs=None)):
+            item['reduced_relaxation'] = True
+            return trial
         moves = []
         for v in remaining:
             point = np.asarray(list(candidate.points[v]), dtype=np.float32)
@@ -369,20 +383,25 @@ def _relax_contacts(mesh, mm, contacts, settings, item, affected):
 def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, folder):
     """Keep indexed connectivity across STL export at zero-width Boolean contacts."""
     from .reduction import vertex_displacement_bound
-    item = report['surface_union']['stl_contacts'] = {'accepted': False}
+    audit = report.get('surface_union', report)
+    item = audit['stl_contacts'] = {'accepted': False}
     try:
         contacts = mm.findCloseVertices(mesh, 0.)
         count = item['coincident_vertices'] = contacts.count()
         if not count:
             item['reason'] = 'unique_coordinates'
             return mesh, info
-        tracker.update(95, 'Проверка связности Boolean при записи STL')
+        tracker.update(95, 'Проверка связности при записи STL')
+        if count > 8192:
+            raise ValueError('Область соприкосновения слишком велика для локальной правки.')
         shell_sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)))
         with tempfile.TemporaryDirectory(prefix='contacts-', dir=folder) as temp:
             path = Path(temp)/'contacts.stl'
-            item['initial_stl_matches_indexed'], item['before_stl'] = _stl_connectivity(mesh, path, mm, info, shell_sizes)
-            if count > 8192:
-                raise ValueError('Область соприкосновения слишком велика для локальной правки.')
+            # Equal coordinates already prove Blender will weld distinct
+            # indices. Keep the optional before/after diagnostic inexpensive.
+            if info['triangles'] < 10000:
+                item['initial_stl_matches_indexed'], item['before_stl'] = _stl_connectivity(
+                    mesh, path, mm, info, shell_sizes)
             affected = mm.getIncidentFaces(mesh.topology, contacts)
             candidate = None
             if count <= 64 and info['triangles'] >= 10000:
@@ -399,7 +418,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             stable, item['after_stl'] = _stl_connectivity(candidate, path, mm, info, shell_sizes)
             if not stable:
                 raise ValueError('Связность при повторном чтении STL различается.')
-            if report['surface_union'].get('method') == 'verified_seams':
+            if audit.get('method') == 'verified_seams':
                 from .surface_recovery import check_surface
                 check = item['fidelity'] = {}
                 check_surface(source, candidate, mm, settings.quality_mm, report['acceleration'], check)
@@ -412,7 +431,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
         return candidate, dict(info, signed_volume_mm3=candidate.volume())
     except (OSError, ValueError, RuntimeError, MemoryError) as exc:
         item['reason'] = str(exc)
-        if 'before_stl' in item:
+        if item.get('coincident_vertices'):
             report['warnings'].append('В местах касания связность при экспорте в STL может измениться. '+str(exc))
         return mesh, info
 

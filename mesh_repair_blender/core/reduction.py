@@ -701,7 +701,7 @@ def projection_arrays(projections, mm):
 
 
 def _project_max(source, target, mm, cache, reuse):
-    """Compute one directed maximum. The cache belongs to a single QEM search."""
+    """Compute one directed maximum. Only reuse a projector for an immutable target."""
     from meshlib import mrmeshnumpy as mn
     from .compute import unmatched_vertices
     count = source.topology.numValidVerts()
@@ -743,9 +743,20 @@ def _project_max(source, target, mm, cache, reuse):
     return peak
 
 
+def one_way_distance_sq(source, target, mm, *, cap_sq=float(np.finfo(np.float32).max), cache=None, reuse=False):
+    """All incident source vertices to the target surface, with a native fallback."""
+    if cache is not None:
+        try:
+            squared = _project_max(source, target, mm, cache, reuse)
+            if squared is not None:
+                return squared
+        except (MemoryError, RuntimeError, ValueError, TypeError):
+            pass
+    return mm.findMaxDistanceSqOneWay(mm.MeshPart(target), mm.MeshPart(source), None, cap_sq)
+
+
 def measured_distance(reference, candidate, mm, measurements=None, cutoff=None, cache=None):
     """Measure both vertex-to-surface directions, or establish that a candidate already fails."""
-    a, b = mm.MeshPart(reference), mm.MeshPart(candidate)
     cap_sq = float(np.finfo(np.float32).max)
     if cutoff is not None:
         # Round outward so that hitting the SDK's float32 cap always exceeds cutoff.
@@ -753,17 +764,9 @@ def measured_distance(reference, candidate, mm, measurements=None, cutoff=None, 
         if measurements is not None:
             measurements['measurement_cap_mm'] = math.sqrt(cap_sq)
     largest = 0.
-    for name, target, source in (('result_to_source_mm', a, b), ('source_to_result_mm', b, a)):
-        squared = None
-        if cache is not None:
-            try:
-                forward = target is a
-                squared = _project_max(candidate if forward else reference, reference if forward else candidate,
-                                       mm, cache, forward)
-            except (MemoryError, RuntimeError, ValueError, TypeError):
-                pass
-        if squared is None:
-            squared = mm.findMaxDistanceSqOneWay(target, source, None, cap_sq)
+    for name, source, target in (('result_to_source_mm', candidate, reference),
+                                 ('source_to_result_mm', reference, candidate)):
+        squared = one_way_distance_sq(source, target, mm, cap_sq=cap_sq, cache=cache, reuse=target is reference)
         if not math.isfinite(squared) or squared < 0:
             return math.inf
         distance = math.sqrt(squared)

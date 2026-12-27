@@ -1478,8 +1478,14 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             per_pass = original['components'] == 1 and not shellwise and not dense
             options = {'checkpoint': checkpoint} if per_pass else {}
             deferred = []
+            # A repaired crossing is a fragile edge constraint. Test each
+            # pass there immediately so the first failure can protect the
+            # local feature within the same search budget. Also stop
+            # speculating once an earlier scale failed on this surface.
             if (per_pass and not settings.strict_tolerance and settings.simplify_curved
                     and phase == 'search' and original['triangles'] >= 5000
+                    and report.get('surface_union', {}).get('method') != 'verified_seams'
+                    and not any(a.get('reason') for a in summary['attempts'])
                     and report.get('algorithm') in {'surface_repair', 'solid_union', 'surface_solid_union'}):
                 options['deferred'] = deferred
             if dense:
@@ -1621,11 +1627,15 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
         # Reuse the collision set (or measure the outliers only once), and
         # freeze that neighbourhood on a fresh copy of the repaired surface.
         if iteration == 2 and best is None and failed_patch is not None:
-            from .adaptive import retry
+            from .adaptive import EXTRA_SECONDS, retry
             rejected, hits = failed_patch
             failed_patch = None
             last = summary['attempts'][-1]
-            if (last['elapsed_seconds'] < 3. and
+            # Budget the hotspot search and up to two protected passes.
+            # A fixed three-second cutoff made the same geometry select a
+            # much denser result on a busy or less powerful machine.
+            remaining = EXTRA_SECONDS - report.get('adaptive_repair', {}).get('elapsed_seconds', 0.)
+            if (3*last['elapsed_seconds'] < remaining and
                     ((last.get('reason') == 'self_intersections' and 0 < hits.count() <= 64) or
                      last.get('reason') == 'sample_exceeds_tolerance')):
                 with retry(report, 'protect_features') as (trial, stop):

@@ -168,6 +168,7 @@ def test_distance_only_miss_protects_both_sides_and_adds_new_contacts(tmp_path, 
 
     def propose(mesh, sdk, settings, tracker, **options):
         assert mesh is source
+        assert 'deferred' not in options
         points = set(map(tuple, options.get('frozen_points', [])))
         attempts.append(points)
         if not points:
@@ -186,3 +187,24 @@ def test_distance_only_miss_protects_both_sides_and_adds_new_contacts(tmp_path, 
     assert len(attempts) == 4 and attempts[2] < attempts[3]
     assert report['simplification']['search_stop'] == 'accepted_protected_surface'
     assert engine.valid(engine.diagnostics(result, mm))
+
+
+@pytest.mark.parametrize('scale', [.25, 1., 3.])
+def test_small_fold_classification_tracks_tolerance_and_size(scale):
+    from mesh_repair_blender.core import surface_recovery as sr
+    body = folded_edges(scale, 7)
+    hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(body))
+    count = hits.count()
+    tracker = engine.Progress(lambda _: None)
+    report = {'acceleration': {'cuda_disabled': True}}
+    narrow, broad = {}, {}
+    for ratio, audit in ((.004, broad), (.04, narrow)):
+        settings = engine.Settings(ratio*scale, remove_small_shells=True, disable_cuda=True)
+        result = sr.repair_fine_contacts(body, hits, mm, settings, tracker, report, math.inf, audit)
+        if audit is broad:
+            assert result is None and audit['reason'] == 'broad_contacts'
+        else:
+            assert result is not None and engine.valid(result[1])
+            assert audit['accepted'] and audit['surface']['accepted']
+            assert audit['final_intersecting_faces'] == 0
+    assert mm.findSelfCollidingTrianglesBS(mm.MeshPart(body)).count() == count > 0

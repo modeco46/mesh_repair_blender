@@ -139,6 +139,21 @@ def test_real_gap_survives_subpixel_validation():
     assert np.isnan(z[4, :8]).all() and np.isnan(z[11:14, 10:15]).all()
 
 
+def test_long_open_ridge_is_protected_between_supported_endpoints(monkeypatch):
+    # A narrow lip half way between rows. Endpoints already have support,
+    # and a taller layer covers a short stretch in the middle.
+    vertices = np.array([[2., 4.5, 2.], [18., 4.5, 2.], [10., 4.6, 0.]])
+    mesh = mn.meshFromFacesVerts(np.array([[0, 1, 2]], np.int32), vertices.astype(np.float32))
+    z = np.zeros((10, 21), np.float32)
+    z[4, [2, 18]] = 2.
+    z[4, 10] = 3.
+    audit = {}
+    monkeypatch.setattr(plane_repair, 'RAY_BATCH', 8)
+    plane_repair._protect_rims(mesh.topology, vertices, z, np.zeros(2), 1., 1.2, audit)
+    assert 0 < audit['protected_rim_samples'] <= audit['rim_samples'] <= 16*8
+    assert np.all(z[4, 2:19] >= 2.) and z[4, 10] == 3.
+
+
 def test_diagonally_connected_slit_never_becomes_a_chain_of_bores():
     z = np.full((33, 33), np.nan, np.float32)
     z[4:29, 4:29] = 1.

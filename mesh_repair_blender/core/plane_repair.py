@@ -141,6 +141,45 @@ def _inspect_gaps(z, origin, step, q, batch, audit):
         audit['substep_gaps_closed'] = len(np.unique(ids[fill]))
 
 
+def _protect_points(z, origin, step, q, points):
+    """Raise the nearest node only for peaks without a nearby supporting ray."""
+    support = np.zeros(len(points), dtype=bool)
+    coords = (points[:, :2]-origin)/step
+    ix, iy = np.floor(coords).astype(np.int32).T
+    for i in (ix, ix+1):
+        for j in (iy, iy+1):
+            near = (coords[:, 0]-i)**2+(coords[:, 1]-j)**2 <= 1.
+            support |= near & (z[j, i] >= points[:, 2]-.1*q)
+    x, y = np.rint(coords[~support]).astype(np.int32).T
+    np.fmax.at(z, (y, x), points[~support, 2])
+    return len(x)
+
+
+def _protect_rims(topology, vertices, z, origin, step, q, audit):
+    """Sample open edges between vertices. A steep rim can fall between rays
+    even when both of its endpoints are supported. Bound work independently
+    of the number of interior faces and process long contours in batches.
+    """
+    edges = topology.findLeftBdEdges()
+    pairs = np.fromiter((int(v) for e in edges for v in (topology.org(e), topology.dest(e))),
+                        dtype=np.int32, count=2*edges.count()).reshape(-1, 2)
+    start, end = vertices[pairs.T]
+    delta = end-start
+    lengths = np.linalg.norm(delta[:, :2], axis=1)
+    stride = max(.5*step, lengths.sum()/(16*RAY_BATCH))
+    counts = np.maximum(0, np.ceil(lengths/stride).astype(np.int64)-1)
+    offsets = np.cumsum(counts)
+    total = int(counts.sum())
+    protected = 0
+    for i in range(0, total, RAY_BATCH):
+        index = np.arange(i, min(i+RAY_BATCH, total))
+        edge = np.searchsorted(offsets, index, side='right')
+        fraction = 1.-(offsets[edge]-index)/(counts[edge]+1)
+        points = start[edge]+fraction[:, None]*delta[edge]
+        protected += _protect_points(z, origin, step, q, points)
+    audit.update(rim_samples=total, protected_rim_samples=protected)
+
+
 def _project(mesh, mm, frame, vertices, step, shape, q, tracker, audit):
     from meshlib import mrmeshnumpy as mn
     surface = mm.MeshPart(mesh)
@@ -170,19 +209,8 @@ def _project(mesh, mm, frame, vertices, step, shape, q, tracker, audit):
     audit['visible_samples'] = int(np.isfinite(z).sum())
     if not audit['visible_samples']:
         raise ValueError('В выбранном направлении не видна поверхность рельефа.')
-    # A peak between rays may be missed entirely. Add its height at the
-    # nearest node only if no nearby ray already supports that point.
-    support = np.zeros(len(vertices), dtype=bool)
-    coords = (vertices[:, :2]-origin)/step
-    ix, iy = np.floor(coords).astype(np.int32).T
-    for i in (ix, ix+1):
-        for j in (iy, iy+1):
-            near = (coords[:, 0]-i)**2+(coords[:, 1]-j)**2 <= 1.
-            support |= near & (z[j, i] >= vertices[:, 2]-.15*q)
-    x, y = np.rint(coords[~support]).astype(np.int32).T
-    np.fmax.at(z, (y, x), vertices[~support, 2])
-    audit['protected_vertices'] = len(x)
-    del coords, ix, iy, x, y, support
+    audit['protected_vertices'] = _protect_points(z, origin, step, q, vertices)
+    _protect_rims(mesh.topology, vertices, z, origin, step, q, audit)
     tracker.update(51, 'Проверка просветов рельефа')
     _inspect_gaps(z, origin, step, q, batch, audit)
 

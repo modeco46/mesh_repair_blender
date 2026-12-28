@@ -417,6 +417,49 @@ def check_redundant_walls(addon):
         print('INSTALLED_WALL_RECOVERY_OK', tabs_only)
 
 
+def check_plane_offer(addon):
+    bpy.ops.object.select_all(action='DESELECT')
+    theta = np.arange(48)*(2*np.pi/48)
+    points, faces = [], []
+    for radius, height in [(2., .4), (1., .6)]:
+        base = len(points)
+        for z in [.05*np.sin(theta*3), np.full_like(theta, height)]:
+            points.extend(zip(radius*np.cos(theta), radius*np.sin(theta), z))
+        center = len(points)
+        points.append((0., 0., height))
+        for i in range(48):
+            a, b = base+i, base+(i+1) % 48
+            faces.extend([(a, b, b+48, a+48), (a+48, b+48, center)])
+    data = bpy.data.meshes.new('Stacked relief')
+    data.from_pydata(points, [], faces)
+    source = bpy.data.objects.new('Stacked relief', data)
+    bpy.context.collection.objects.link(source)
+    source.select_set(True)
+    bpy.context.view_layer.objects.active = source
+    bpy.context.view_layer.update()
+    settings = bpy.context.scene.mesh_repair_settings
+    settings.strict_tolerance = False
+    settings.quality_mm = .04
+    assert not bpy.ops.mesh_repair.close_plane.poll()
+    assert bpy.ops.mesh_repair.check_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert report['plane_offer']['contours'] == 2 and bpy.ops.mesh_repair.close_plane.poll()
+    assert not source.hide_get() and bpy.context.active_object == source
+    source.select_set(False)
+    assert not bpy.ops.mesh_repair.close_plane.poll()
+    source.select_set(True)
+    settings.quality_mm = .04
+    assert bpy.ops.mesh_repair.close_plane('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, report = finish(addon, addon._ACTIVE)
+    assert runtime.stage == 'Готово', runtime.message
+    assert report['algorithm'] == 'projected_relief' and not report['voxel_passes']
+    assert report['source_deviation']['vertices_over_quality'] == 0 and report['after']['components'] == 1
+    assert report['after']['self_intersecting_faces'] == report['after']['boundary_loops'] == 0
+    assert source.hide_get() and not bpy.ops.mesh_repair.close_plane.poll()
+    assert not runtime.result_object.data.validate()
+    print('INSTALLED_PLANE_REPAIR_OK', report['after']['triangles'])
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -471,7 +514,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.8" and report["engine_revision"] == "blender-1.9.8"
+    assert report["blender_addon_version"] == "1.9.9" and report["engine_revision"] == "blender-1.9.9"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -496,6 +539,7 @@ def main():
     check_damaged_open_back(addon)
     check_damaged_open_back(addon, uneven=True)
     check_redundant_walls(addon)
+    check_plane_offer(addon)
 
 
 if __name__ == "__main__":

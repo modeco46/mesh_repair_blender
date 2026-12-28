@@ -54,6 +54,12 @@ def _current_advice(context):
     return None
 
 
+def _plane_offer(context):
+    if _ADVICE is not None and context.mode == "OBJECT" and _ADVICE["key"] == _selection_key(context):
+        return _ADVICE.get("plane")
+    return None
+
+
 @persistent
 def _geometry_updated(scene, depsgraph):
     global _ADVICE
@@ -411,6 +417,7 @@ def _finish_job(context, job):
             report["blender_mm_per_unit"] = job["mm_per_unit"]
             if _ADVICE is not None and _ADVICE["job_id"] == job["id"]:
                 _ADVICE["report"] = report.get("tolerance_advice")
+                _ADVICE["plane"] = report.get("plane_offer")
                 if status == "ok" and job["operation"] == "check":
                     _apply_checked_quality(context, job, report)
             if status == "ok" and job["operation"] == "repair":
@@ -424,6 +431,10 @@ def _finish_job(context, job):
             elif report.get("reconstruction_validation"):
                 _update_summary(runtime, report, job["operation"])
                 runtime.has_result = False
+        if status == "plane_closure_available":
+            runtime.stage = "Открытый рельеф"
+            runtime.message = result["message"]
+            return
         if status in {"retry_without_sharpening", "voxel_fallback_available"}:
             runtime.retry_available = status == "retry_without_sharpening"
             runtime.voxel_retry_available = status == "voxel_fallback_available" or job.get("request_voxels", False)
@@ -464,10 +475,13 @@ def _finish_job(context, job):
         _redraw(context)
 
 
-def _begin(context, operation, operator, force_no_sharp=False, request_voxels=False):
+def _begin(context, operation, operator, force_no_sharp=False, request_voxels=False, request_plane=False):
     global _ACTIVE, _ADVICE
     if _ACTIVE is not None:
         operator.report({"WARNING"}, "MeshRepair уже выполняет задачу.")
+        return {"CANCELLED"}
+    if request_plane and not _plane_offer(context):
+        operator.report({"WARNING"}, "Выделение или настройки изменились. Проверьте сетку заново.")
         return {"CANCELLED"}
     if operation == "check":
         _ADVICE = None
@@ -528,13 +542,18 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         else:
             export = write_selected_stl(context, job["source"], "SCENE")
             job["mm_per_unit"] = export["mm_per_blender_unit"]
+            plane_offered = operation == "repair" and bool(_plane_offer(context))
             previous = _current_advice(context) if operation == "repair" else None
             prepared = _ADVICE.get("prepared") if previous else None
             _ADVICE = {"key": _selection_key(context), "job_id": job["id"], "report": previous,
                        "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
                                    for uid in (obj.session_uid, obj.data.session_uid)}}
             values = _settings_dict(settings, force_no_sharp, request_voxels)
-            if previous and previous.get("origin") == "check" and previous.get("curve", {}).get("complete"):
+            if request_plane:
+                values["request_plane"] = True
+            elif plane_offered:
+                values["plane_already_offered"] = True
+            elif previous and previous.get("origin") == "check" and previous.get("curve", {}).get("complete"):
                 values["checked_advice"] = previous
                 if (prepared and not request_voxels and not force_no_sharp
                         and previous["surface_trial"]["quality_mm"] == settings.quality_mm):
@@ -616,6 +635,20 @@ class MESH_REPAIR_OT_repair_selected(_MeshRepairModal, Operator):
 
     def execute(self, context):
         return _begin(context, "repair", self, self.force_no_sharp, self.request_voxels)
+
+
+class MESH_REPAIR_OT_close_plane(_MeshRepairModal, Operator):
+    bl_idname = "mesh_repair.close_plane"
+    bl_label = "Закрыть плоскостью"
+    bl_description = ("Соединить видимый рельеф с плоским дном. Поднутрения и скрытые полости заполнятся. "
+                      "Исходные объекты сохранятся")
+
+    @classmethod
+    def poll(cls, context):
+        return _ACTIVE is None and bool(_plane_offer(context))
+
+    def execute(self, context):
+        return _begin(context, "repair", self, request_plane=True)
 
 
 class MESH_REPAIR_OT_check_selected(_MeshRepairModal, Operator):
@@ -992,6 +1025,21 @@ class MESHREPAIR_PT_panel(Panel):
         column = layout.column()
         column.enabled = not runtime.busy
         column.prop(settings, "quality_mm")
+        plane = None if runtime.busy else _plane_offer(context)
+        if plane:
+            option = column.box()
+            normal = plane["normal"]
+            axis = max(range(3), key=lambda i: abs(normal[i]))
+            side = ("+" if normal[axis] > 0 else "−") + "XYZ"[axis]
+            option.label(text="Рельеф со стороны " + side)
+            for line in textwrap.wrap("Поднутрения и скрытые полости заполнятся.", width=max(12, int((width-30)/7))):
+                option.label(text=line)
+            minimum = plane["minimum_quality_mm"]
+            if settings.quality_mm + 1e-8 < minimum:
+                _metric(option, "Допуск от", f"{minimum:g} мм".replace(".", ","))
+            action = option.row()
+            action.enabled = settings.quality_mm + 1e-8 >= minimum
+            action.operator("mesh_repair.close_plane", icon="MESH_PLANE")
         row = column.row()
         row.scale_y = 1.7
         row.operator("mesh_repair.repair_selected", icon="MOD_REMESH")
@@ -1045,6 +1093,7 @@ _CLASSES = (
     MeshRepairSettings,
     MeshRepairRuntime,
     MESH_REPAIR_OT_repair_selected,
+    MESH_REPAIR_OT_close_plane,
     MESH_REPAIR_OT_check_selected,
     MESH_REPAIR_OT_apply_tolerance,
     MESH_REPAIR_OT_stop,

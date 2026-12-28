@@ -45,8 +45,12 @@ class Settings:
     voxelize_capped_relief: bool = False   # Rebuild the verified back on the freshly exported selection for this retry.
     production_resolution_mm: float = .01   # Used only for Check and the voxel cost estimate.
     extend_relief_base: bool = True
+    request_plane: bool = False  # one explicit operation, never inherited from a previous job
+    plane_already_offered: bool = False  # keep the ordinary Repair button available after the prompt
 
     def validate(self):
+        if self.request_plane and (self.strict_tolerance or self.request_voxel_fallback):
+            raise ValueError('Закрытие плоскостью несовместимо со строгой проверкой и воксельным ремонтом.')
         if self.voxel_policy not in ('auto', 'off', 'manual'):
             raise ValueError('Неизвестный режим воксельного ремонта.')
         if not math.isfinite(self.production_resolution_mm) or self.production_resolution_mm < 0:
@@ -91,6 +95,10 @@ class SharpeningRetryRequired(RepairRetryRequired):
 
 class VoxelFallbackRequired(RepairRetryRequired):
     status = 'voxel_fallback_available'
+
+
+class PlaneClosureAvailable(RepairRetryRequired):
+    status = 'plane_closure_available'
 
 
 class Progress:
@@ -2048,7 +2056,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.8',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.9',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2083,6 +2091,36 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     # prepare_orientation works on a copy. Retain the loaded source and its
     # native AABB tree for every subsequent check against the input.
     reference = mesh
+    if settings.request_plane:
+        from .plane_repair import proposal, reconstruct
+        tracker.update(6, 'Проверка направления рельефа')
+        profile = proposal(reference, mm)
+        if not profile:
+            raise ValueError('У выделенной сетки не найдено общего открытого основания.')
+        report['before'] = dict(topology_info(reference, mm), self_intersecting_faces=None,
+                                collision_check='not_enumerated', area_mm2=reference.area(),
+                                dimensions_mm=list(reference.computeBoundingBox().size()))
+        report.update(algorithm='projected_relief', surface_class='open_relief', plane_offer=profile,
+                      algorithm_reason='Видимая поверхность рельефа соединена с общей плоскостью.',
+                      voxel_passes=[])
+        final, report['after'], measured = reconstruct(reference, mm, settings, profile, tracker, report)
+        del report['plane_offer']
+        report['steps'].append({'name': 'Закрытие общей плоскостью', **report['plane_repair']})
+        return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
+                        array_output, [], measured)
+    if (not surface_only and not settings.plane_already_offered and settings.voxel_policy == 'off'
+            and not mesh.topology.isClosed()
+            and mesh.topology.numValidFaces() >= DENSE_MESH_FACES):
+        from .plane_repair import offer
+        profile = offer(mesh, mm, settings)
+        # Suggest projection before spending the full assembly budget when
+        # the temporary cap route cannot accept the longest opening.
+        if (profile and profile['longest_contour'] > 2048 and profile['warped_contours'] >= 3
+                and 2*profile['warped_contours'] > profile['contours']):
+            report['before'] = dict(topology_info(mesh, mm), self_intersecting_faces=None,
+                                    collision_check='not_enumerated')
+            report.update(plane_offer=profile, algorithm='open_relief_preflight', voxel_passes=[])
+            raise PlaneClosureAvailable(report, 'У рельефа несколько неплоских открытых контуров.')
     # The STL reader splits vertex fans at shared edges. Try to recover
     # the original solids before deduplication or filling their apparent rims.
     try_sheets = (duplicated.value and not settings.strict_tolerance
@@ -2331,6 +2369,15 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if repaired is None:
         if not info['closed'] and hole_report['holes_after']:
             report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
+        if not surface_only and settings.voxel_policy != 'auto' and not before['closed']:
+            from .plane_repair import offer
+            profile = offer(reference, mm, settings)
+            if profile:
+                report['plane_offer'] = profile
+                if settings.voxel_policy == 'off':
+                    reason = _surface_rejection(report)
+                    report.update(algorithm='surface_routes_exhausted', algorithm_reason=reason, voxel_passes=[])
+                    raise PlaneClosureAvailable(report, reason)
         if surface_only or (settings.voxel_policy == 'off' and not settings.request_voxel_fallback):
             reason = _surface_rejection(report)
             report.update(algorithm='surface_routes_exhausted', algorithm_reason=reason, voxel_passes=[])
@@ -2435,7 +2482,6 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         repaired, after = contract_zero_edges(repaired, after, mm, report['surface_union'])
         report['after'] = after
     emit(f"После ремонта: {info['triangles']:,} → {after['triangles']:,} треугольников.")
-    tmp = folder/'result.stl'
     final = repaired
     if settings.collapse_coplanar or settings.simplify_curved:
         final = simplify_attempts(repaired, None, mm, settings, tracker, report, emit, folder, shape_reference)
@@ -2558,8 +2604,19 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         if array_output is None and final is not baseline:
             fallbacks.append((baseline, base_info, 'adaptive_reduction'))
         del baseline
+    del repaired, shape_reference, guarded
+    if settings.collapse_coplanar and not skip_planar:
+        del before_planar
+    return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
+                    array_output, fallbacks, final_measurement)
+
+
+def _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
+             array_output, fallbacks, final_measurement):
+    """Use the same validated Blender transfer and STL round trip for every route."""
     t = time.monotonic()
     if array_output is None:
+        tmp = folder/'result.stl'
         exported, final_info = _export_stl(final, tmp, mm, tracker, report, emit, fallbacks)
         artifacts = {'stl': str(tmp)}
         report['output'] = str(tmp)
@@ -2575,9 +2632,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         report['final_roundtrips'] = 0  # STL round-trips only.
     report['after'] = final_info
     fallbacks.clear()
-    del repaired, final, shape_reference, guarded
-    if settings.collapse_coplanar and not skip_planar:
-        del before_planar
+    del final
     report['steps'].append({'name': stage, 'elapsed_seconds': time.monotonic()-t})
     from .deviation import source_deviation
     # Blender's on-demand colour map reads the source and indexed vertices.
@@ -2598,7 +2653,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             report['source_deviation'] = source_deviation(reference, exported, mm, settings.quality_mm,
                 map_tmp, report['acceleration'], tracker.callback(98, 99, 'Карта отклонения от исходника'), emit,
                 allow_local=not settings.strict_tolerance and final_measurement is None,
-                collapsed_by_weld=orientation.get('collapsed_by_weld', ()), nearest=nearest)
+                collapsed_by_weld=report.get('orientation', {}).get('collapsed_by_weld', ()), nearest=nearest)
             if final_measurement is not None and report['source_deviation']['vertices_over_quality']:
                 raise RuntimeError('После записи STL превышен допуск исходной поверхности.')
     except (RuntimeError, MemoryError) as exc:

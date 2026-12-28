@@ -252,6 +252,8 @@ def main():
     assert operators[-1] == "mesh_repair.save_report"
     assert "production_resolution_mm" in [args[1] for name, args, _ in events if name == "prop"]
     assert "extend_relief_base" in [args[1] for name, args, _ in events if name == "prop"]
+    assert "preserve_cavities" in [args[1] for name, args, _ in events if name == "prop"]
+    assert not addon._settings_dict(context.scene.mesh_repair_settings)["preserve_cavities"]
     assert "offer_voxels" in [args[1] for name, args, _ in events if name == "prop"]
     # Refuse a stale snapshot after manual geometry edits.
     result.data.vertices[0].co.x += 1

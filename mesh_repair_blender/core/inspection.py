@@ -67,6 +67,8 @@ def shell_summary(mesh, mm, *, component_count=None, geometry=None):
             tri = verts[faces[sl]]
             np.minimum.at(minimum, groups[sl], tri.min(axis=1))
             np.maximum.at(maximum, groups[sl], tri.max(axis=1))
+        if geometry is not None:
+            geometry.update(bounds=(minimum, maximum), closed_shells=open_edges == 0)
     order = np.argsort(-sizes)[:2000]
     largest = int(np.argmax(sizes))
     shells = [{'id': int(i)+1, 'triangles': int(sizes[i]), 'closed': bool(open_edges[i] == 0),
@@ -120,6 +122,10 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     report = {'operation': 'check', 'source': str(source), 'units': 'mm', 'checked': True,
             'info': info, 'shells': shells, 'loader': loader, 'warnings': warnings, 'orientation': orientation,
             'acceleration': capabilities(settings.disable_cuda), 'elapsed_seconds': time.monotonic()-started}
+    if settings.preserve_cavities:
+        from .cavities import identify
+        identify(mesh, mm, report, geometry=geometry, shells=shells, check_only=True)
+        report['elapsed_seconds'] = time.monotonic()-started
     if info['boundary_loops']:
         from .plane_repair import offer
         profile = offer(mesh, mm, settings)

@@ -47,6 +47,7 @@ class Settings:
     extend_relief_base: bool = True
     request_plane: bool = False  # one explicit operation, never inherited from a previous job
     plane_already_offered: bool = False  # keep the ordinary Repair button available after the prompt
+    preserve_cavities: bool = False
 
     def validate(self):
         if self.request_plane and (self.strict_tolerance or self.request_voxel_fallback):
@@ -1977,8 +1978,8 @@ def _removed_before_final_cleanup(report):
 
 
 def _revert_adaptive_reduction(report, baseline, reason):
-    report['adaptive_repair']['restored_verified_surface'] = True
-    if 'removed_shells' in report:
+    report.setdefault('adaptive_repair', {})['restored_verified_surface'] = True
+    if 'removed_shells' in report and reason != 'cavity_clearance':
         report['removed_shells'] = _removed_before_final_cleanup(report)
     for name in ('simplification', 'planar_finish', 'degenerate_cleanup'):
         if report.get(name, {}).get('accepted'):
@@ -2004,6 +2005,8 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
         roundtrips.append(final_info)
         if valid(final_info):
             shells_changed = final_info['components'] != report['after']['components']
+            if shells_changed and report.get('cavities', {}).get('preserved'):
+                raise RuntimeError('При записи STL изменилась связность стенок полостей.')
             if not shells_changed or not fallbacks:
                 if shells_changed:
                     # STL stores triangle soup. Its loader can split coincident
@@ -2056,7 +2059,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-1.9.9',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.0.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2088,6 +2091,11 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                         'non_finite_vertices': 0}
     if skipped.value:
         report['warnings'].append(f'Загрузчик пропустил непригодные грани: {skipped.value}. Проверьте форму результата.')
+    protected = None
+    if settings.preserve_cavities:
+        from .cavities import identify
+        tracker.update(5, 'Проверка внутренних полостей')
+        mesh, protected = identify(mesh, mm, report)
     # prepare_orientation works on a copy. Retain the loaded source and its
     # native AABB tree for every subsequent check against the input.
     reference = mesh
@@ -2107,7 +2115,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         del report['plane_offer']
         report['steps'].append({'name': 'Закрытие общей плоскостью', **report['plane_repair']})
         return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
-                        array_output, [], measured)
+                        array_output, [], measured, protected=protected)
     if (not surface_only and not settings.plane_already_offered and settings.voxel_policy == 'off'
             and not mesh.topology.isClosed()
             and mesh.topology.numValidFaces() >= DENSE_MESH_FACES):
@@ -2466,6 +2474,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         tracker.update(71, 'Удаление мелких оболочек')
         from .inspection import shell_summary, small_shell_faces
         small = small_shell_faces(repaired, mm)
+        if protected and small.any():
+            small = protected.keep_enclosing_shells(repaired, small, mm)
         if small.count() and small.count() < repaired.topology.numValidFaces():
             _, removed = shell_summary(repaired.cloneRegion(small), mm)
             report['removed_shells'].extend(removed)
@@ -2604,16 +2614,26 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         if array_output is None and final is not baseline:
             fallbacks.append((baseline, base_info, 'adaptive_reduction'))
         del baseline
+    cavity_baseline = repaired if protected else None
     del repaired, shape_reference, guarded
     if settings.collapse_coplanar and not skip_planar:
         del before_planar
     return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
-                    array_output, fallbacks, final_measurement)
+                    array_output, fallbacks, final_measurement, protected=protected, cavity_baseline=cavity_baseline)
 
 
 def _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
-             array_output, fallbacks, final_measurement):
+             array_output, fallbacks, final_measurement, *, protected=None, cavity_baseline=None):
     """Use the same validated Blender transfer and STL round trip for every route."""
+    if protected:
+        from .cavities import restore
+        tracker.update(95, 'Контроль внутренних полостей')
+        final = restore(protected, final, cavity_baseline, mm, report)
+        # Exterior-only snapshots must never replace a hollow result at export.
+        fallbacks.clear()
+        reference = protected.source
+        final_measurement = None
+        del protected, cavity_baseline
     t = time.monotonic()
     if array_output is None:
         tmp = folder/'result.stl'
@@ -2700,10 +2720,23 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
         report['warnings'].append(f'Отклонение наружных вершин исходника {deviation:.6g} мм '
                                   f'превышает выбранный шаг {settings.quality_mm:g} мм. Проверьте места ремонта.')
     from .inspection import shell_summary
-    summary, report['shells'] = shell_summary(exported, mm, component_count=final_info['components'])
+    cavities = report.get('cavities', {}).get('preserved', 0)
+    geometry = {} if cavities else None
+    summary, report['shells'] = shell_summary(exported, mm, component_count=final_info['components'], geometry=geometry)
+    if cavities:
+        from .cavities import signed_volumes
+        negative = signed_volumes(exported, geometry['groups'], geometry['bounds']) < 0
+        if int(negative.sum()) != cavities:
+            raise RuntimeError('Контроль числа и направления стенок полостей не пройден.')
+        for shell in report['shells']:
+            if negative[shell['id']-1]:
+                shell['kind'] = 'внутренняя полость'
+        summary['internal_cavities'] = cavities
     report['after'].update(summary)
-    count = report['after']['components']
-    if count > 1:
+    count = report['after']['components'] - cavities
+    if count > 1 and cavities:
+        report['warnings'].append(f'После ремонта осталось отдельных тел {count}. Стенки полостей в это число не входят.')
+    elif count > 1:
         report['warnings'].append(f'В файле {count} замкнутых оболочек. Раздельные детали сохранены; перемычки не добавлялись.')
     report.update(status='repaired' if count == 1 else 'repaired_multiple_shells',
                   artifacts=artifacts, work_directory=str(folder),

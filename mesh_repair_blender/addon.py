@@ -45,7 +45,7 @@ def _selection_key(context):
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
             settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
             settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda,
-            settings.extend_relief_base, settings.offer_voxels)
+            settings.extend_relief_base, settings.preserve_cavities, settings.offer_voxels)
 
 
 def _current_advice(context):
@@ -115,6 +115,11 @@ class MeshRepairSettings(PropertyGroup):
                     "сохранив внутренние отверстия. Направление определяется по основанию",
     )
     restore_sharp_edges: BoolProperty(name="Восстанавливать острые рёбра", default=False)
+    preserve_cavities: BoolProperty(
+        name="Сохранять внутренние полости", default=False, update=_quality_changed,
+        description="Сохранить замкнутые внутренние стенки с обратным направлением нормалей. "
+                    "Стенки должны целиком находиться внутри замкнутого тела и не касаться других поверхностей",
+    )
     remove_small_shells: BoolProperty(name="Удалять оболочки < 50 граней", default=True)
     disable_cuda: BoolProperty(name="Без CUDA", default=False)
     offer_voxels: BoolProperty(
@@ -148,6 +153,7 @@ class MeshRepairRuntime(PropertyGroup):
     components: IntProperty(default=0, options={"SKIP_SAVE"})
     boundary_loops: IntProperty(default=0, options={"SKIP_SAVE"})
     back_contours: IntProperty(default=0, options={"SKIP_SAVE"})
+    cavity_count: IntProperty(default=-1, options={"SKIP_SAVE"})
     intersections: IntProperty(default=0, options={"SKIP_SAVE"})
     warning_count: IntProperty(default=0, options={"SKIP_SAVE"})
     backend: StringProperty(default="", options={"SKIP_SAVE"})
@@ -177,6 +183,7 @@ def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
         "extend_relief_base": settings.extend_relief_base,
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
+        "preserve_cavities": settings.preserve_cavities,
         "disable_cuda": settings.disable_cuda,
         "request_voxel_fallback": request_voxels and settings.offer_voxels,
         "voxel_policy": "manual" if settings.offer_voxels else "off",
@@ -291,6 +298,8 @@ def _update_summary(runtime, report, operation):
     runtime.triangles_before = int(before.get("triangles", 0) or 0)
     runtime.triangles_after = int(after.get("triangles", 0) or 0)
     runtime.components = int(after.get("components", 0) or 0)
+    cavities = report.get("cavities", {})
+    runtime.cavity_count = int(cavities.get("found" if operation == "check" else "preserved", -1))
     runtime.boundary_loops = int(after.get("boundary_loops", 0) or 0)
     runtime.back_contours = 0
     if operation == "repair" and report.get("after") and not report.get("voxel_passes"):
@@ -640,7 +649,7 @@ class MESH_REPAIR_OT_repair_selected(_MeshRepairModal, Operator):
 class MESH_REPAIR_OT_close_plane(_MeshRepairModal, Operator):
     bl_idname = "mesh_repair.close_plane"
     bl_label = "Закрыть плоскостью"
-    bl_description = ("Соединить видимый рельеф с плоским дном. Поднутрения и скрытые полости заполнятся. "
+    bl_description = ("Соединить видимый рельеф с плоским дном. Поднутрения и скрытые углубления рельефа заполнятся. "
                       "Исходные объекты сохранятся")
 
     @classmethod
@@ -1001,6 +1010,9 @@ class MESHREPAIR_PT_panel(Panel):
             if runtime.triangles_after != runtime.triangles_before:
                 _metric(box, "Грани после", f"{runtime.triangles_after:,}")
             _metric(box, "Оболочки", runtime.components)
+            if runtime.cavity_count >= 0:
+                label = "Найдено полостей" if runtime.operation == "check" else "Сохранено полостей"
+                _metric(box, label, runtime.cavity_count)
             _metric(box, "Дыры", runtime.boundary_loops)
             if runtime.back_contours:
                 _metric(box, "Тыл закрыт · контуров", runtime.back_contours)
@@ -1032,7 +1044,7 @@ class MESHREPAIR_PT_panel(Panel):
             axis = max(range(3), key=lambda i: abs(normal[i]))
             side = ("+" if normal[axis] > 0 else "−") + "XYZ"[axis]
             option.label(text="Рельеф со стороны " + side)
-            for line in textwrap.wrap("Поднутрения и скрытые полости заполнятся.", width=max(12, int((width-30)/7))):
+            for line in textwrap.wrap("Поднутрения и скрытые углубления рельефа заполнятся.", width=max(12, int((width-30)/7))):
                 option.label(text=line)
             minimum = plane["minimum_quality_mm"]
             if settings.quality_mm + 1e-8 < minimum:
@@ -1075,6 +1087,7 @@ class MESHREPAIR_PT_panel(Panel):
             advanced.prop(settings, "simplify_curved")
             advanced.prop(settings, "strict_tolerance")
             advanced.prop(settings, "weld_close_vertices")
+            advanced.prop(settings, "preserve_cavities")
             advanced.prop(settings, "remove_small_shells")
             advanced.prop(settings, "disable_cuda")
             advanced.prop(settings, "offer_voxels")

@@ -96,10 +96,16 @@ def report_html(report):
             line(f"После CutAndFill: максимум {fmt(deviation['max_deviation_mm'])} мм; "
                  f"вершин > {fmt(deviation['warning_threshold_mm'])} мм: {deviation['exceeding_vertices']}.")
             line('Наихудшая точка исходника: '+', '.join(fmt(v) for v in deviation['top10'][0]['coordinates_mm'])+' мм.')
+    protected = report.get('cavities')
+    if protected:
+        section('Внутренние полости')
+        line(f"В исходной сетке найдено {protected['found']}.")
+        if report.get('after'):
+            line(f"В исправленной сетке сохранено {protected['preserved']}.")
     cavities = report.get('removed_cavities', [])
     if cavities:
-        line(f"Удалено внутренних полостей и пластин нулевой толщины: {len(cavities)} "
-             f"({fmt(sum(item['triangles'] for item in cavities))} граней). Полости внутри детали не сохраняются.", 'warning')
+        line(f"При очистке воксельной сетки удалено полостей и пластин нулевой толщины {len(cavities)} "
+             f"({fmt(sum(item['triangles'] for item in cavities))} граней).", 'warning')
     for shell in report.get('removed_shells', []):
         line(f"Удалена мелкая оболочка: {shell['triangles']} граней, центр {shell['center_mm']} мм.", 'warning')
     after = report.get('after')

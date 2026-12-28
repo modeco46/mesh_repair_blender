@@ -460,6 +460,55 @@ def check_plane_offer(addon):
     print('INSTALLED_PLANE_REPAIR_OK', report['after']['triangles'])
 
 
+def check_hollow(addon):
+    bpy.ops.object.select_all(action='DESELECT')
+    bpy.ops.mesh.primitive_cube_add(size=10, location=(0, 0, 0))
+    outer = bpy.context.active_object
+    bpy.ops.mesh.primitive_cube_add(size=6, location=(0, 0, 0))
+    inner = bpy.context.active_object
+    inner.data.flip_normals()
+    inner.data.update()
+    outer.select_set(True)
+    bpy.context.view_layer.update()
+    settings = bpy.context.scene.mesh_repair_settings
+    assert not settings.preserve_cavities
+    settings.remove_small_shells = True
+    settings.preserve_cavities = True
+    assert bpy.ops.mesh_repair.check_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, check = finish(addon, addon._ACTIVE)
+    assert check['cavities']['found'] == runtime.cavity_count == 1
+    assert addon._current_advice(bpy.context) is not None
+    settings.preserve_cavities = False
+    assert addon._current_advice(bpy.context) is None
+    for preserve, volume in [(True, 784.), (False, 1000.)]:
+        settings.preserve_cavities = preserve
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in (outer, inner):
+            obj.hide_set(False)
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = outer
+        bpy.context.view_layer.update()
+        assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+        runtime, repair = finish(addon, addon._ACTIVE)
+        assert runtime.stage == 'Готово', runtime.message
+        assert repair['settings']['preserve_cavities'] is preserve
+        assert runtime.cavity_count == (1 if preserve else -1)
+        assert repair['blender_addon_version'] == '2.0.0' and repair['engine_revision'] == 'blender-2.0.0'
+        info = repair['after']
+        assert info['components'] == 1+int(preserve) and abs(info['signed_volume_mm3']-volume) < 1e-4
+        assert info['self_intersecting_faces'] == info['boundary_loops'] == 0
+        result = runtime.result_object.data
+        assert len(result.polygons) == 12*(1+int(preserve)) and not result.validate()
+        print('INSTALLED_CAVITY_OK', preserve, info['signed_volume_mm3'])
+    # The last result is solid. A scan with zero matches is distinct from
+    # skipping the scan when the option is off.
+    settings.preserve_cavities = True
+    assert bpy.ops.mesh_repair.check_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
+    runtime, check = finish(addon, addon._ACTIVE)
+    assert check['cavities']['found'] == runtime.cavity_count == 0
+    settings.preserve_cavities = False
+
+
 def main():
     package = "bl_ext.user_default.mesh_repair_blender"
     assert package in bpy.context.preferences.addons, "ZIP must be installed and enabled"
@@ -514,7 +563,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "1.9.9" and report["engine_revision"] == "blender-1.9.9"
+    assert report["blender_addon_version"] == "2.0.0" and report["engine_revision"] == "blender-2.0.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1
@@ -540,6 +589,7 @@ def main():
     check_damaged_open_back(addon, uneven=True)
     check_redundant_walls(addon)
     check_plane_offer(addon)
+    check_hollow(addon)
 
 
 if __name__ == "__main__":

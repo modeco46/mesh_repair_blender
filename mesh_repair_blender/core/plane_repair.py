@@ -275,7 +275,7 @@ def reconstruct(mesh, mm, settings, profile, tracker, report):
             or not audit['indexable'] or audit['degenerate_faces'] or audit['coincident_vertices']):
         audit['rejected_mesh'] = info
         raise ValueError('Рельеф с плоским основанием не прошёл проверку сетки.')
-    audit.update(through_holes=info['components']-info['vertices']+info['triangles']//2)
+    audit.update(through_holes=info['components']-(2*info['vertices']-info['triangles'])//4)
     tracker.update(80, 'Проверка наружных вершин исходника')
     measured = source_deviation(mesh, candidate, mm, q, None, report['acceleration'],
                                 tracker.callback(80, 95, 'Проверка наружных вершин исходника'))

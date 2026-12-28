@@ -25,6 +25,7 @@ def main():
     mesh_repair_blender.register()
     settings = bpy.context.scene.mesh_repair_settings
     assert abs(settings.quality_mm - .02) < 1e-6
+    assert not settings.preserve_cavities
     assert all(getattr(settings, name) for name in (
         "collapse_coplanar", "simplify_curved", "weld_close_vertices", "remove_small_shells", "hide_sources"))
     assert not settings.restore_sharp_edges and not settings.disable_cuda and not settings.strict_tolerance

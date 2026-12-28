@@ -1,5 +1,6 @@
 """Independent, generated inputs for directional closure of open reliefs."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -152,6 +153,30 @@ def test_long_open_ridge_is_protected_between_supported_endpoints(monkeypatch):
     plane_repair._protect_rims(mesh.topology, vertices, z, np.zeros(2), 1., 1.2, audit)
     assert 0 < audit['protected_rim_samples'] <= audit['rim_samples'] <= 16*8
     assert np.all(z[4, 2:19] >= 2.) and z[4, 10] == 3.
+
+
+def test_grazing_rays_cannot_cross_the_base_or_raise_a_false_spike(monkeypatch):
+    mesh = open_ring(.8, 3., .1, .64)
+    vertices = mn.getNumpyVerts(mesh).astype(float)
+    q = .04
+    shape = plane_repair._shape(np.ptp(vertices, axis=0), q)
+    original = mn.toNumpyArray
+
+    def grazing(points):
+        hits = original(points).copy()
+        if len(hits) < np.prod(shape):  # contour refinement
+            ids = np.flatnonzero(np.isfinite(hits[:, 2]))
+            if len(ids) >= 2:
+                hits[ids[:2], 2] = [-10., 10.]
+        return hits
+
+    monkeypatch.setattr(mn, 'toNumpyArray', grazing)
+    audit = {}
+    v, f = plane_repair._project(mesh, mm, np.eye(3), vertices, plane_repair.PITCH*q, shape, q,
+                                 SimpleNamespace(update=lambda *args: None), audit)
+    assert audit['out_of_bounds_hits'] >= 2
+    assert v[:, 2].min() == audit['base_mm'] and v[:, 2].max() <= vertices[:, 2].max()
+    assert engine.valid(engine.diagnostics(mn.meshFromFacesVerts(f, v.astype(np.float32)), mm))
 
 
 def test_diagonally_connected_slit_never_becomes_a_chain_of_bores():

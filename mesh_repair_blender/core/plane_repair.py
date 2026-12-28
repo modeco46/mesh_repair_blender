@@ -185,6 +185,10 @@ def _project(mesh, mm, frame, vertices, step, shape, q, tracker, audit):
     surface = mm.MeshPart(mesh)
     normal = frame[:, 2]
     bottom, top = vertices[:, 2].min(), vertices[:, 2].max()
+    rounding = 8*np.finfo(np.float32).eps*max(1., float(abs(vertices).max()))
+    gap = max(rounding, .025*q)
+    if gap > .1*q:
+        raise ValueError('Недостаточна точность координат. Переместите рельеф ближе к началу сцены.')
     origin = vertices[:, :2].min(axis=0)-2*step
     start = top+max(1., top-bottom)
     points = mm.std_vector_Vector3_float()
@@ -196,7 +200,15 @@ def _project(mesh, mm, frame, vertices, step, shape, q, tracker, audit):
         xyz = np.ascontiguousarray(xy @ frame[:, :2].T+start*normal, dtype=np.float32)
         directions = np.broadcast_to(direction, xyz.shape).copy()
         mm.multiRayMeshIntersect(surface, mn.fromNumpyArray(xyz), mn.fromNumpyArray(directions), result)
-        return mn.toNumpyArray(points) @ normal  # NaN for empty space
+        height = mn.toNumpyArray(points) @ normal  # NaN for empty space
+        # A ray grazing a nearly parallel wall can give a finite intersection
+        # outside the entire source. Reject it on every pass, including the
+        # contour search after the base has already been chosen.
+        invalid = (height < bottom-rounding) | (height > top+rounding)
+        if invalid.any():
+            audit['out_of_bounds_hits'] = audit.get('out_of_bounds_hits', 0)+int(invalid.sum())
+            height[invalid] = np.nan
+        return np.clip(height, bottom, top, out=height)
 
     def batch(xy):
         return np.concatenate([cast(xy[i:i+RAY_BATCH]) for i in range(0, len(xy), RAY_BATCH)])
@@ -225,11 +237,7 @@ def _project(mesh, mm, frame, vertices, step, shape, q, tracker, audit):
             height[hits] = value[hits]
         return (inside+outside)*.5, height
 
-    rounding = 8*np.finfo(np.float32).eps*max(1., float(abs(vertices).max()))
-    gap = max(rounding, .025*q)
-    if gap > .1*q:
-        raise ValueError('Недостаточна точность координат. Переместите рельеф ближе к началу сцены.')
-    base = min(bottom, float(np.nanmin(z)))-gap
+    base = bottom-gap
     audit.update(base_mm=float(base), clearance_mm=float(bottom-base))
     tracker.update(52, 'Построение поверхности и плоского основания')
     return build_solid(z, origin, step, .4*q, base, trace, audit)

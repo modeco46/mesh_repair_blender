@@ -77,7 +77,10 @@ def main(folder, operation):
     if (points.ndim != 2 or points.shape[1] != 3 or triangles.shape[1] != 3 or
             not np.isfinite(points).all() or triangles.min() < 0 or triangles.max() >= len(points)):
         raise ValueError('Invalid exact arrangement')
-    np.save(folder / 'points.npy', np.ascontiguousarray(points, dtype=np.float32))
+    # Order the faces around a crossing before rounding near-coincident
+    # intersection points to Blender's float32 coordinates.
+    dtype = np.float64 if operation == 'exterior' else np.float32
+    np.save(folder / 'points.npy', np.ascontiguousarray(points, dtype=dtype))
     np.save(folder / 'triangles.npy', np.ascontiguousarray(triangles, dtype=np.int32))
     if dlls is not None:
         dlls.close()

@@ -122,6 +122,12 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         params.touchNearBdEdges = True
         params.bdVerts = candidate.topology.findBdVerts()
         frozen = mm.FaceBitSet()
+        if prepared.get('protect_thin_contacts'):
+            # QEM displacement may exceed the gap between neighbouring
+            # fans. Keep both walls and a buffer of adjacent triangles.
+            close = mm.findCloseVertices(candidate, settings.quality_mm)
+            frozen = mm.getIncidentFaces(candidate.topology, close) | mm.findDegenerateFaces(mm.MeshPart(candidate))
+            mm.expand(candidate.topology, frozen, 3)
         if frozen_points:
             # Locate on the re-packed reference; face and vertex IDs before
             # packOptimally are not transferable to the decimator.

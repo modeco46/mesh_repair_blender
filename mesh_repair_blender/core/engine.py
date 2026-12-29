@@ -1318,7 +1318,9 @@ def cleanup_exported(exported, path, mm, settings, tracker, report, folder, emit
     return exported
 
 
-def _preserve_new_backs(prepared, report):
+def _protect_repaired_features(prepared, report):
+    if report.get('surface_union', {}).get('method') == 'contact_hull':
+        prepared['protect_thin_contacts'] = True
     backing = report.get('relief_backing', {})
     if backing.get('accepted'):
         prepared['back_planes'] = [d for d in backing['details']
@@ -1348,6 +1350,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
     tracker.update(76, 'Подготовка к упрощению')
 
     dense = settings.simplify_curved and original['triangles'] >= DENSE_MESH_FACES
+    contact_hull = report.get('surface_union', {}).get('method') == 'contact_hull'
 
     oversize = dense and original['triangles'] > OUTPUT_FACE_BUDGET
     near_budget = None
@@ -1493,11 +1496,11 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             # speculating once an earlier scale failed on this surface.
             if (per_pass and not settings.strict_tolerance and settings.simplify_curved
                     and phase == 'search' and original['triangles'] >= 5000
-                    and report.get('surface_union', {}).get('method') != 'verified_seams'
+                    and not contact_hull and report.get('surface_union', {}).get('method') != 'verified_seams'
                     and not any(a.get('reason') for a in summary['attempts'])
                     and report.get('algorithm') in {'surface_repair', 'solid_union', 'surface_solid_union'}):
                 options['deferred'] = deferred
-            if dense:
+            if dense or contact_hull:
                 options['single_pass'] = True
             if phase == 'budget_endpoints':
                 options['target_faces'] = OUTPUT_FACE_BUDGET * 98 // 100
@@ -1514,7 +1517,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                     summary['preparation_seconds'] = time.monotonic()-t
                 options['prepared'] = prepared if base is None else rd.prepare_reduction(
                     base, mm, components=original['components'])
-                _preserve_new_backs(options['prepared'], report)
+                _protect_repaired_features(options['prepared'], report)
             candidate, stages = reduce(working, mm, settings, tracker, error_scale=factor,
                 preserve_planar_corners=report.get('algorithm') in {
                     'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'closed_components_preserved'}, **options)
@@ -1719,6 +1722,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             # candidate, even if a later, larger scale gives a worse mesh.
             if best is None or info['triangles'] < best[1]['triangles']:
                 best = candidate, info, item
+            if contact_hull:
+                summary['search_stop'] = 'accepted_protected_contacts'
+                break
             if item.get('used_local_allowance'):
                 summary['search_stop'] = 'isolated_deviation_reached'
                 break
@@ -1808,7 +1814,7 @@ def finish_planar_faces(reference, current, mm, settings, tracker, report, emit,
         # A simplified whole body can have <50 faces. The general reducer's
         # small-shell exclusion must not disable its planar finishing pass.
         prepared = {'candidate': current, 'protected': None, 'protected_count': 0}
-        _preserve_new_backs(prepared, report)
+        _protect_repaired_features(prepared, report)
         candidate, stages = rd.propose_reduction(current, mm, planar, tracker, error_scale=.001, prepared=prepared)
         item['stages'] = stages
         if candidate.topology.numValidFaces() >= before['triangles']:
@@ -2059,7 +2065,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.0.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.0.1',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2195,6 +2201,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if settings.request_voxel_fallback and settings.voxelize_capped_relief and relief is None:
         raise ValueError('Не удалось повторно построить проверенную крышку на текущем выделении. Запустите обычный ремонт.')
     backing_reference = None
+    union_references = {}
     defer_patches = not dense_input and not settings.request_voxel_fallback
     local_limit = max(settings.local_fix_max_faces, int(info['triangles']*settings.local_fix_fraction))
     if relief is None and defer_patches and info['boundary_loops'] and before['self_intersecting_faces'] > local_limit:
@@ -2356,7 +2363,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             report['dense_routing']['surface_route'] = 'compact_voxel_grid'
         elif repaired is None:
             from .surface_union import repair_assembly
-            repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, reference)
+            repaired, after = repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, reference,
+                                              union_references)
             if repaired is not None and 'source_deviation' in report['surface_union']:
                 guarded = (repaired, after, report['surface_union']['source_deviation'])
             if dense_input and repaired is not None:
@@ -2454,7 +2462,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                            'Оставшиеся дефекты не удалось безопасно исправить. Файл не сохранён.')
     if (not settings.strict_tolerance and report['algorithm'] in
             {'surface_repair', 'solid_union', 'surface_solid_union', 'grouped_solid_union', 'local_cut_and_fill'}
-            and report.get('surface_union', {}).get('method') != 'verified_seams'):
+            and report.get('surface_union', {}).get('method') not in {'verified_seams', 'contact_hull'}):
         from .surface_fit import remove_fins
         repaired, after = remove_fins(repaired, after, mm, settings.quality_mm, report)
     report['after'] = after
@@ -2547,6 +2555,16 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 fidelity.update(accepted=False, reason=str(exc))
         else:
             fidelity = surface_fidelity(union_source, final, mm, settings.quality_mm, report['acceleration'])
+            if fidelity['accepted'] and 'exterior' in union_references:
+                from .surface_recovery import check_surface
+                # Measure the entire change from the split solid, including
+                # the repair itself. Do not renew the error budget at QEM.
+                try:
+                    fidelity['accepted'] = (not mm.findCloseVertices(final, 0.).any() and check_surface(
+                        union_references['exterior'], final, mm, settings.quality_mm, report['acceleration'],
+                        fidelity.setdefault('outer_hull', {})))
+                except (ValueError, RuntimeError, MemoryError) as exc:
+                    fidelity.update(accepted=False, reason=str(exc))
         report['surface_union']['after_reduction'] = fidelity
         if not fidelity['accepted']:
             final, report['after'] = repaired, after

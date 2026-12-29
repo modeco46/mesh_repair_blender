@@ -32,12 +32,13 @@ def run_solver(cmd, root, deadline):
             raise RuntimeError(log.read().decode('utf-8', errors='replace').strip() or f'solver exit {code}')
 
 
-def _exact(mesh, operation, mm, folder, deadline, *, interior_only_faces=None):
-    result, _ = _arrangement(mesh, operation, mm, folder, deadline, interior_only_faces=interior_only_faces)
+def _exact(mesh, operation, mm, folder, deadline, exterior=None, *, interior_only_faces=None):
+    result, _ = _arrangement(mesh, operation, mm, folder, deadline, interior_only_faces=interior_only_faces,
+                             exterior=exterior)
     return result
 
 
-def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=None, trace_faces=None):
+def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=None, trace_faces=None, exterior=None):
     from meshlib import mrmeshnumpy as mn
     # NumPy accessors expose slots; the solver must receive only valid indices.
     mesh = mm.Mesh(mesh)
@@ -77,7 +78,11 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
         if trace_faces is not None and trace_faces.any():
             indices = np.load(root/'exposed.npy', allow_pickle=False)
             patch = vertices[triangles[indices]]
-        return mn.meshFromFacesVerts(triangles, vertices), patch
+        result = mn.meshFromFacesVerts(triangles, vertices)
+        if (exterior is not None and operation == 'exterior'
+                and (not result.topology.isClosed() or mm.hasMultipleEdges(result.topology))):
+            exterior.update(points=vertices, faces=triangles)
+        return result, patch
 
 
 def surface_fidelity(source, candidate, mm, quality, acceleration):
@@ -439,7 +444,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
 def _clean(mesh, mm, settings, tracker, audit, folder, deadline, *, seam_repair=None):
     from .engine import diagnostics, repair_reconstruction_intersections, valid
     if not mesh.topology.isClosed() or not mesh.topology.checkValidity():
-        raise ValueError('Поверхность разомкнулась при переводе в координаты Blender.')
+        raise ValueError('После объединения остались открытые или некорректные стыки.')
     regions = mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     keep = mm.FaceBitSet()
     positive = [region for region in regions if mesh.volume(region) > 0]
@@ -767,7 +772,7 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
     return None, None
 
 
-def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, *, supported_rims=False):
+def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, references=None, *, supported_rims=False):
     from .engine import DENSE_MESH_FACES, Progress, clean_json, valid
     started = time.monotonic()
     # Allow a large arrangement to finish verifying an already constructed
@@ -885,7 +890,16 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
-                candidate = _exact(mesh, 'exterior', mm, folder, deadline)
+                exterior = {}
+                candidate = _exact(mesh, 'exterior', mm, folder, deadline, exterior)
+                if (exterior and not settings.strict_tolerance and overlap is None
+                        and report.get('orientation', {}).get('method') != 'shared_sheets'):
+                    from .contact_hull import recover
+                    tracker.update(42, 'Разделение пересекающихся стенок')
+                    candidate, after, exterior_mesh = recover(
+                        mesh, mm, settings, item['acceleration'], folder, deadline,
+                        attempt.setdefault('contact_hull', {}), **exterior)
+                del exterior
             raw_hull = candidate if route == 'exterior_arrangement' and overlap is not None else None
             compare_source = supported_rims or report.get('orientation', {}).get('method') == 'shared_sheets'
             original = source if source is not None and compare_source else mesh
@@ -938,7 +952,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             # Keep the ordinary fast acceptance path. For an isolated miss
             # reuse the closed candidate instead of redoing a whole assembly.
             if (not check['accepted'] and valid(after) and not settings.strict_tolerance
-                    and not compare_source and not verified_overlap
+                    and not compare_source and not verified_overlap and 'contact_hull' not in attempt
                     and max(check['result_to_operands_mm'], check['exterior_to_result_mm']) <= 2*settings.quality_mm
                     and check['exterior_over_tolerance'] <= 64
                     and not (route == 'repair_operands' and any(op.get('early_conditioning') for op in item['operands']))):
@@ -967,6 +981,10 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     raise ValueError('Суммарное отклонение от исходника превысило допуск.')
                 item['source_deviation'] = measured
             item.update(accepted=True, method=route, elapsed_seconds=time.monotonic()-started)
+            if 'contact_hull' in attempt:
+                item['method'] = 'contact_hull'
+                if references is not None:
+                    references['exterior'] = exterior_mesh
             if repaired_seams or verified_parts:
                 item['method'] = 'verified_seams'
             if adaptive:

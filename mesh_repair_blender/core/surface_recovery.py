@@ -16,7 +16,9 @@ from .compute import Projector, component_ids
 from .deviation import inside_flags
 from .orientation import orient_closed_components
 from .reduction import projection_arrays
-from .surface_fit import MAX_SAMPLES, verify_and_fit, vertex_outliers
+from .surface_fit import verify_and_fit
+from .measure import measure as check_surface
+from .canonical import changed as changed_faces  # noqa: F401
 
 
 def _distances(points, target, projector, mm, q, exterior=False):
@@ -27,10 +29,13 @@ def _distances(points, target, projector, mm, q, exterior=False):
     ids, squared = projection_arrays(out, mm)
     if len(ids) != len(xyz) or (ids < 0).any() or not np.isfinite(squared).all():
         raise ValueError('Не удалось проверить расстояние до поверхности.')
-    dist = np.sqrt(np.maximum(squared, 0))
+    from .policy import DoubleTree
+    if not hasattr(projector, 'oracle'):
+        projector.oracle = DoubleTree(target)
+    dist = np.sqrt(np.maximum(squared.astype(float), 0))
     if exterior:
         dist[inside_flags(xyz, dist, target, mm, q)] = 0.
-    return dist
+    return projector.oracle.confirm(points, dist, q)
 
 
 def _samples(tri, vertices=False):
@@ -108,13 +113,16 @@ def temporary_closure(source, mm, settings, audit, acceleration):
     mesh.pack()
     rings = mesh.topology.findHoleRepresentiveEdges()
     audit['temporary_rims'] = len(rings)
-    if mesh.topology.findLeftBdEdges().count() > 65536:
-        raise ValueError('Слишком много открытых рёбер для временного закрытия.')
-    for edge in rings:
-        if len(mm.trackRightBoundaryLoop(mesh.topology, edge)) > 2048:
-            raise ValueError('Слишком длинный контур для временного закрытия.')
+    large = mesh.topology.findLeftBdEdges().count() > 65536
     original = mm.FaceBitSet(mesh.topology.getValidFaces())
-    if len(rings):
+    if large or any(len(mm.trackRightBoundaryLoop(mesh.topology, e)) > 2048 for e in rings):
+        # A fan is only a temporary proposal. An exposed or folded lid
+        # still has to pass the cap, occupancy and bidirectional checks.
+        audit['temporary_strategy'] = 'bounded_fans'
+        for edge in rings:
+            if not mesh.topology.left(edge).valid():
+                mm.fillHoleTrivially(mesh, edge)
+    elif len(rings):
         params = mm.FillHoleParams()
         params.smoothBd = False
         mm.fillHoles(mesh, rings, params)
@@ -152,109 +160,6 @@ def _solid_components(mesh, mm, settings):
     if not keep.any():
         raise ValueError('После объединения не осталось объёмных оболочек.')
     return mesh.cloneRegion(keep)
-
-
-def changed_faces(source, result):
-    """Omit only identical triangles. Matching individual corners is insufficient."""
-    from meshlib import mrmeshnumpy as mn
-    from .compute import coincident_indices
-    meshes = source, result
-    sizes = [m.topology.numValidFaces() for m in meshes]
-    if (min(sizes) < 10000 or max(sizes) > min(2_000_000, 3*min(sizes)) or
-            any(m.topology.faceSize() != count or m.topology.numValidVerts() != len(m.points.vec_)
-                for m, count in zip(meshes, sizes))):
-        return None, None
-    target = mn.getNumpyVerts(result)
-    if not 0 < len(target) < 2**21:
-        return None, None
-    mapping = coincident_indices(mn.getNumpyVerts(source), target)
-    if np.count_nonzero(mapping >= 0) < len(mapping)//8:
-        return None, None
-    # Three 21-bit IDs fit exactly. Orientation is checked separately by
-    # the topology and occupancy tests. Here only geometric distance matters.
-    def codes(faces):
-        i, j, k = np.sort(faces, axis=1).astype(np.int64).T
-        return (i << 42) | (j << 21) | k
-
-    a = codes(mapping[mn.getNumpyFaces(source.topology)])
-    b = codes(mn.getNumpyFaces(result.topology))
-    _, ia, ib = np.intersect1d(a, b, return_indices=True)
-    left, right = (np.ones(size, dtype=bool) for size in sizes)
-    left[ia] = right[ib] = False
-    return left, right
-
-
-def _sample_surface(source, target, mm, q, acceleration, exterior, deadline, defects=None, changed=None):
-    from meshlib import mrmeshnumpy as mn
-    if source.topology.faceSize() != source.topology.numValidFaces():
-        source = mm.Mesh(source)
-        source.pack()
-    v, f = mn.getNumpyVerts(source), mn.getNumpyFaces(source.topology)
-    projector = Projector(target, mm, acceleration)
-    # Interior edges occur twice with opposite directions. Boundary faces
-    # retain all three samples, including the unpaired edges of open inputs.
-    boundary = None
-    if not source.topology.isClosed():
-        boundary = np.zeros(len(f), dtype=bool)
-        bd = np.asarray(mn.getNumpyBitSet(source.topology.findBdFaces()), dtype=bool)
-        boundary[:min(len(f), len(bd))] = bd[:len(f)]
-    if changed is not None:
-        f = f[changed]
-        if boundary is not None:
-            boundary = boundary[changed]
-    maximum = 0.
-    for start in range(0, len(f), 32768):
-        check_deadline(deadline)
-        block = f[start:start+32768]
-        prev = np.roll(block, 1, axis=1)
-        edges = block < prev
-        if boundary is not None:
-            edges[boundary[start:start+len(block)]] = True
-        points = np.vstack((v[block].mean(axis=1), (v[block[edges]]+v[prev[edges]])*.5))
-        err = _distances(points, target, projector, mm, q, exterior)
-        maximum = max(maximum, float(err.max()))
-        if maximum > q:
-            if defects is None or maximum > 2*q:
-                break
-            bad = points[err > q]
-            if len(bad) > MAX_SAMPLES:
-                bad = np.unique(bad, axis=0)
-            defects.update(map(tuple, bad[:MAX_SAMPLES+1]))
-            if len(defects) > MAX_SAMPLES:
-                break
-    return maximum
-
-
-def check_surface(source, candidate, mm, q, acceleration, audit, deadline=math.inf, *, defects=None):
-    """Check both directions at vertices, edge midpoints and face centers."""
-    audit['accepted'] = False
-    check_deadline(deadline)
-    # Reuse the native AABB tree through multiple fitting rounds.
-    # Only a sparse mesh with unused points needs a private packed copy.
-    if source.topology.numValidVerts() != len(source.points.vec_):
-        source = mm.Mesh(source)
-        source.pack()
-    measured = audit['vertices'] = su.surface_fidelity(source, candidate, mm, q, acceleration)
-    if not measured['accepted']:
-        if defects is not None:
-            if measured['result_to_operands_mm'] > q:
-                vertex_outliers(candidate, source, mm, q, acceleration, deadline, defects, False)
-            elif measured['exterior_over_tolerance']:
-                vertex_outliers(source, candidate, mm, q, acceleration, deadline, defects, True)
-        return False
-    source_faces, candidate_faces = changed_faces(source, candidate)
-    if source_faces is not None:
-        audit['identical_faces'] = int(len(source_faces)-np.count_nonzero(source_faces))
-    for name, first, second, exterior, changed in [('result_to_input_mm', candidate, source, False, candidate_faces),
-                                                   ('exterior_to_result_mm', source, candidate, True, source_faces)]:
-        bad = set() if defects is not None else None
-        audit[name] = _sample_surface(first, second, mm, q, acceleration, exterior, deadline, bad, changed)
-        if not audit[name] <= q:
-            if defects is not None and audit[name] <= 2*q and len(bad) <= MAX_SAMPLES:
-                defects.extend((p, exterior) for p in sorted(bad))
-            return False
-    audit['accepted'] = True
-    return True
 
 
 def check_occupancy(closed, result, mm, q, audit, deadline=math.inf):

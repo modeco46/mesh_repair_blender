@@ -197,11 +197,20 @@ def verify_and_fit(source, result, info, mm, q, acceleration, tracker, deadline,
         detail = {'before': surface, 'samples': len(defects),
                   'points_mm': [list(map(float, p)) for p, _ in defects]}
         fit['attempts'].append(detail)
-        result, info = _fit(source, result, defects, mm, q, deadline, detail)
-        from .reduction import vertex_displacement_bound
-        proof = vertex_displacement_bound(original, result, q)
-        detail['max_displacement_mm'] = proof.get('max_vertex_displacement_mm')
-        if not proof['verified'] or not math.isfinite(info['signed_volume_mm3']):
+        try:
+            proposed, updated = _fit(source, result, defects, mm, q, deadline, detail)
+        except ValueError as exc:
+            detail['reason'] = str(exc)
             break
+        from .reduction import vertex_displacement_bound
+        proof = vertex_displacement_bound(original, proposed, q)
+        detail['max_displacement_mm'] = proof.get('max_vertex_displacement_mm')
+        if not proof['verified'] or not math.isfinite(updated['signed_volume_mm3']):
+            break
+        result, info = proposed, updated
         tracker.update(62, 'Повторная проверка всей поверхности')
+    from .regions import improve
+    result, info = improve(source, result, info, mm, q, acceleration, deadline, audit)
+    if audit['surface']['accepted']:
+        return result, info
     raise ValueError('Отклонение поверхности на стыках превышает допуск.')

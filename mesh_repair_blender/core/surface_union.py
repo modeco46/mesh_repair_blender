@@ -64,8 +64,16 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
                     or mm.findSelfCollidingTriangles(part, outCollidingPairs=None, regionMap=mapping)):
                 raise ValueError('invalid_solid_groups')
             np.save(root/'groups.npy', component_ids(mapping))
-        np.save(root/'vertices.npy', mn.getNumpyVerts(mesh).astype(np.float64))
-        np.save(root/'faces.npy', mn.getNumpyFaces(mesh.topology).astype(np.int64))
+        v = mn.getNumpyVerts(mesh)
+        f = mn.getNumpyFaces(mesh.topology)
+        if operation == 'exterior' and not tracked:
+            from .canonical import ordered_faces, ranks_for
+            rank = ranks_for(v)[0]
+            f = ordered_faces(f, rank)[0]
+            order = rank.argsort(kind='stable')
+            v, f = v[order], np.argsort(order)[f]
+        np.save(root/'vertices.npy', v.astype(np.float64))
+        np.save(root/'faces.npy', f.astype(np.int64))
         del mesh
         if time.monotonic() >= deadline:
             raise TimeoutError('Исчерпан бюджет времени поверхностного объединения.')
@@ -85,14 +93,21 @@ def _arrangement(mesh, operation, mm, folder, deadline, *, interior_only_faces=N
         return result, patch
 
 
-def surface_fidelity(source, candidate, mm, quality, acceleration):
+def surface_fidelity(source, candidate, mm, quality, acceleration, *, capture=None):
     from .deviation import source_deviation
     from .reduction import one_way_distance_sq
     # A Boolean usually leaves most input triangles intact. Matched vertices
     # are already on the target. Project every other vertex, including seams.
     cache = dict(quality=quality, acceleration=acceleration if acceleration is not None else {}, endpoint_pass=True)
     reverse = math.sqrt(one_way_distance_sq(candidate, source, mm, cache=cache))
-    measured = source_deviation(source, candidate, mm, quality, None, acceleration)
+    nearest = None
+    if (capture is not None and candidate.topology.numValidFaces() <= 250_000
+            and candidate.topology.numValidFaces() == candidate.topology.faceSize()
+            and source.topology.numValidVerts() <= 2_000_000):
+        nearest = np.empty(source.topology.numValidVerts(), dtype=np.int32)
+    measured = source_deviation(source, candidate, mm, quality, None, acceleration, nearest=nearest)
+    if capture is not None:
+        capture.update(measured, _nearest=nearest)
     return {'result_to_operands_mm': reverse, 'exterior_to_result_mm': measured['max_deviation_mm'],
             'exterior_over_tolerance': measured['vertices_over_quality'],
             'accepted': math.isfinite(reverse) and reverse <= quality and measured['vertices_over_quality'] == 0}
@@ -772,7 +787,36 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
     return None, None
 
 
-def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, references=None, *, supported_rims=False):
+def _review_candidate(references, source, candidate, info, attempt, check, mm, q, folder, deadline, acceleration):
+    """Never keep a partial operand, a hidden missing shell or a non-exportable hull."""
+    from .surface_recovery import check_occupancy, check_surface
+    from .transfer import indexable
+    if (not indexable(candidate, mm) or mm.findCloseVertices(candidate, 0.).any()
+            or time.monotonic() >= deadline):
+        return
+    hull = attempt.get('contact_hull')
+    if hull is not None:
+        surface = hull['surface']
+    else:
+        surface = attempt.setdefault('review_surface', {})
+        check_surface(source, candidate, mm, q, acceleration, surface, deadline)
+        if not check_occupancy(source, candidate, mm, q, attempt.setdefault('occupancy', {}), deadline):
+            return
+        sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(candidate)))
+        with tempfile.TemporaryDirectory(prefix='review-', dir=folder) as tmp:
+            stable, attempt['stl'] = _stl_connectivity(candidate, Path(tmp)/'check.stl', mm, info, sizes)
+            if not stable:
+                return
+    peak = max(surface['max_mm'], check['result_to_operands_mm'], check['exterior_to_result_mm'])
+    if not math.isfinite(peak) or peak <= q:
+        return
+    prior = references.get('review')
+    if not prior or peak < prior[2]['max_mm']:
+        references['review'] = candidate, info, dict(surface, max_mm=peak, level='OVER', accepted=False,
+                                                     bound_valid=False, method=attempt['method'])
+
+
+def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, references=None, *, supported_rims=False, _group=False):
     from .engine import DENSE_MESH_FACES, Progress, clean_json, valid
     started = time.monotonic()
     # Allow a large arrangement to finish verifying an already constructed
@@ -782,6 +826,39 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
     deadline = started + seconds
     item = report['surface_union'] = {'accepted': False, 'components': info['components'], 'attempts': [],
                                       'operands': [], 'time_budget_seconds': seconds, 'acceleration': report['acceleration']}
+    ordered = None
+    n = info['components']
+    if (n > 1 and not _group and not supported_rims and settings.union_max_seconds > 0
+            and report.get('orientation', {}).get('method') != 'shared_sheets'):
+        from .assembly import inventory, isolated
+        from meshlib import mrmeshnumpy as mn
+        if mesh.topology.faceSize() != mesh.topology.numValidFaces():
+            mesh = mm.Mesh(mesh)
+            mesh.pack()
+        labels, blocks, _ = inventory(mesh, mm, settings.quality_mm)
+        item['graph'] = dict(expansion_mm=2*settings.quality_mm, groups=len(blocks),
+                             largest=max(map(len, blocks)), sizes=list(map(len, blocks[:128])))
+        if len(blocks) > 1:
+            tracker.update(32, 'Ремонт независимых групп')
+            try:
+                combined = isolated(mesh, labels, blocks, mm, settings, folder, deadline, item)
+            except (ValueError, RuntimeError, MemoryError, OSError) as exc:
+                item['group_fallback'] = str(exc)
+                combined = None
+            if combined is not None:
+                item.update(accepted=True, method='independent_groups', elapsed_seconds=time.monotonic()-started)
+                for sub in item['group_results']:
+                    if sub.get('method') == 'verified_seams':
+                        item['method'] = 'verified_seams'
+                    item['operands'].extend(sub.get('operands', []))
+                    if sub.get('method') == 'preserved':
+                        item['operands'].extend(dict(self_intersecting_faces=0, has_self_intersection=False)
+                                                for _ in range(min(128, sub['size'])))
+                report['algorithm'] = 'surface_solid_union'
+                tracker.checkpoint({'surface_union': clean_json(item)})
+                return combined
+        if n*((info['triangles']+7)//8) <= 128*1024**2:
+            ordered = [mn.faceBitSetFromBools(labels == i) for i in range(n)]
     # MeshLib represents each region with a face bitset. Bound their combined storage.
     if info['components'] * ((info['triangles']+7)//8) > 128*1024**2 or settings.union_max_seconds <= 0:
         item['reason'] = 'assembly_work_budget'
@@ -802,7 +879,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 return fine
         except (ValueError, RuntimeError, MemoryError, TimeoutError) as exc:
             contacts['reason'] = str(exc)
-    regions = [mesh.topology.getValidFaces()] if single else mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
+    regions = [mesh.topology.getValidFaces()] if single else ordered or mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     volumes = [abs(mesh.volume(region)) for region in regions]
     if source is not None and report.get('orientation', {}).get('method') == 'shared_sheets':
         result, checked = _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, folder, deadline)
@@ -813,10 +890,25 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             return result, checked
     parts = []
     overlap = None
-    for route in ('repair_operands', 'restore_operands', 'exterior_arrangement'):
+    routes = ('repair_operands', 'restore_operands', 'exterior_arrangement')
+    # One arrangement processes every fold and contact at once. Avoid a
+    # sequence of exact subprocesses on a highly entangled contact graph.
+    split = report.get('union_attempt', {})
+    if (not single and not supported_rims and not settings.strict_tolerance and
+            split.get('pairs_inside_shell', 0) and split.get('pairs_between_shells', 0) and
+            report.get('orientation', {}).get('method') != 'shared_sheets'):
+        colliding = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh), regionMap=
+                                                    mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))[0])
+        damaged_count = sum((colliding & region).any() for region in regions)
+        item['damaged_operands'] = damaged_count
+        if damaged_count >= 3:
+            routes = ('exterior_arrangement', 'repair_operands', 'restore_operands')
+            item['schedule'] = 'joint_arrangement'
+    failed = []
+    for route in routes:
         if route == 'restore_operands':
             restore = [i for i, op in enumerate(item['operands']) if op.get('early_conditioning')]
-            if not restore or len(parts) != len(regions):
+            if failed or not restore or len(parts) != len(regions):
                 continue
         if route == 'exterior_arrangement':
             if supported_rims:
@@ -860,11 +952,25 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
 
                         local = Progress(progress)
                         local.update(0, 'Исправление повреждённой оболочки')
-                        part, checked = _repair_operand(part, mm, settings, local, report, operand, folder,
-                                                        deadline, not single)
+                        if failed:
+                            operand['deferred_to_group'] = True
+                            parts.append(None)
+                            continue
+                        try:
+                            part, checked = _repair_operand(part, mm, settings, local, report, operand, folder,
+                                                            deadline, not single)
+                        except (RuntimeError, ValueError, OSError) as exc:
+                            operand.update(failed=True, reason=str(exc))
+                            failed.append(index)
+                            parts.append(None)
+                            continue
                         if single:
                             after = checked
                     parts.append(part)
+                if failed:
+                    attempt['failed_operands'] = failed
+                    attempt['retained_operands'] = sum(part is not None for part in parts)
+                    raise ValueError(item['operands'][failed[0]]['reason'])
             elif route == 'restore_operands':
                 # The accelerated operand was sound in isolation but the combined
                 # result failed. Keep all other solids and restore the old path.
@@ -887,7 +993,18 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     params = mm.UniteManyMeshesParams()
                     params.mergeOnFail = params.forceCut = params.useRandomShifts = False
                     params.progressCb = lambda _: time.monotonic() < deadline
-                    candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
+                    if len(parts) >= 3:
+                        joined = mm.Mesh()
+                        for part in parts:
+                            joined.addMesh(part)
+                        try:
+                            candidate = _exact(joined, 'manifold', mm, folder, deadline)
+                            attempt['boolean'] = 'manifold_tree'
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            attempt['manifold_fallback'] = str(exc)
+                            candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
+                    else:
+                        candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
                 exterior = {}
@@ -969,7 +1086,12 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     candidate, after = fitted, fitted_info
                     check = attempt['fidelity'] = seam['surface']['vertices']
                     repaired_seams = True
-            if not check['accepted'] or not valid(after):
+            hull = attempt.get('contact_hull', {}).get('surface', {})
+            if not check['accepted'] or not valid(after) or hull.get('level') == 'OVER':
+                if (references is not None and valid(after) and not compare_source and not settings.strict_tolerance
+                        and not settings.preserve_cavities and not settings.request_voxel_fallback):
+                    _review_candidate(references, mesh, candidate, after, attempt, check, mm,
+                                      settings.quality_mm, folder, deadline, item['acceleration'])
                 if valid(after) and source is not None:
                     _test_larger_step(source, candidate, check, mm, settings, report, deadline)
                 raise ValueError('Наружная поверхность не прошла проверку допуска.')

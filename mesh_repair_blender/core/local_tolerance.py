@@ -8,10 +8,8 @@ from .compute import Projector
 from .reduction import ProjectionLayoutError, projection_arrays
 
 
-LOCAL_FACTOR = 1.12
-MAX_REGIONS = 8
-REGION_RADIUS_IN_STEPS = 4
-MAX_AREA_FRACTION = .005
+from .policy import DoubleTree, Policy, LOCAL_FACTOR, MAX_REGIONS, REGION_RADIUS_IN_STEPS, MAX_AREA_FRACTION
+
 BLOCK_SIZE = 131072
 
 
@@ -36,7 +34,8 @@ def projected_excesses(source, target, mm, q, acceleration, source_origin=None, 
     if source_origin is not None or target_origin is not None:
         shift = np.float32((0. if source_origin is None else source_origin)
                            - (0. if target_origin is None else target_origin))
-    nominal_sq = q*q
+    tree = DoubleTree(target)
+    nominal_sq = max(0., q-max(tree.roundoff, Policy(q, tree.diagonal).beta))**2
     # The SDK accepts a float32 lower bound. An upward rounding here could
     # return an approximate hit just above q for a vertex actually within q.
     lower_bound = float(np.nextafter(np.float32(nominal_sq), np.float32(0)))
@@ -58,12 +57,16 @@ def projected_excesses(source, target, mm, q, acceleration, source_origin=None, 
         faces, squared = projection_arrays(projections, mm)
         if len(faces) != len(block) or (faces < 0).any() or not np.isfinite(squared).all() or (squared < 0).any():
             raise ProjectionLayoutError('Не удалось измерить расстояние для всех вершин участка.')
-        over = squared.astype(np.float64) > nominal_sq
+        distances = np.sqrt(squared.astype(float))
+        if projector.gpu:
+            tree.guard_cuda(query, faces, distances, q)
+        tree.confirm(query, distances, q)
+        over = distances > q
         if over.any():
             positions = block[over].astype(float)
             if source_origin is not None:
                 positions += source_origin
-            yield ids[over], positions, np.sqrt(squared[over].astype(float))
+            yield ids[over], positions, distances[over]
 
 
 def locality(samples, mm, q, measured):
@@ -121,7 +124,8 @@ def locality(samples, mm, q, measured):
     if not centers or observed < measured-.001*q:
         result['reason'] = 'peak_not_confirmed'
         return result
-    result['accepted'] = True
+    result.update(accepted=True, cpu_confirmed=True)
+    result['accepted'] = Policy(q).judge(result['max_deviation_mm'], allowance=result).accepted
     return result
 
 

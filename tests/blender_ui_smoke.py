@@ -76,6 +76,36 @@ def check_crossed_tube(addon, context, operator):
             print("CHECKED_REPAIR_OK", settings.quality_mm, report["after"]["triangles"])
 
 
+def check_review(addon, context, operator):
+    bpy.ops.mesh.primitive_cube_add(size=1.)
+    original = context.active_object
+    runtime = context.window_manager.mesh_repair_runtime
+    assert addon._begin(context, "repair", operator) == {"RUNNING_MODAL"}
+    job = addon._ACTIVE
+    assert job["process"].wait(timeout=60) == 0
+    path = Path(json.loads(job["result_file"].read_text(encoding="utf-8"))["report"])
+    report = json.loads(path.read_text(encoding="utf-8"))
+    report.update(requires_confirmation=True, verdict=dict(level="OVER", max_mm=.055),
+                  regions=[dict(point_mm=[0., 0., .5], distance_mm=.055)])
+    path.write_text(json.dumps(report), encoding="utf-8")
+    objects = len(bpy.data.objects)
+    addon._finish_job(context, job)
+    assert runtime.stage == "Превышен допуск" and addon._pending_result()
+    assert len(bpy.data.objects) == objects and not original.hide_get()
+    events = []
+    addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
+    assert any(kw.get("text") == "Принять вариант" for _, _, kw in events)
+    assert bpy.ops.mesh_repair.retry_import() == {"FINISHED"}
+    assert runtime.result_object is not None and not original.hide_get()
+    assert json.loads(bpy.data.texts[runtime.report_text].as_string())["confirmed_by_user"]
+    from mesh_repair_blender import heatmap
+    import numpy as np
+    obj = runtime.result_object
+    heatmap.attach(obj, np.zeros(len(obj.data.vertices)), .02, regions=report["regions"])
+    assert obj["mesh_repair_map_max_mm"] == 0
+    assert any(c.color[0] > .95 for c in obj.data.color_attributes[heatmap.COLOR].data)
+
+
 def check_result_recovery(addon, context, operator):
     import tempfile
     from unittest.mock import patch
@@ -263,6 +293,7 @@ def main():
         pass
     else:
         raise AssertionError("Edited geometry must not accept the old snapshot")
+    check_review(addon, context, operator)
     check_result_recovery(addon, context, operator)
     previous = addon._CACHED_JOB_DIR
     check_crossed_tube(addon, context, operator)

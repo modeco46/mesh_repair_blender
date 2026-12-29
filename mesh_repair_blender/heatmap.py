@@ -24,7 +24,7 @@ def colors(distances, quality):
     return rgba
 
 
-def attach(obj, values, quality):
+def attach(obj, values, quality, *, regions=(), mm_per_unit=1.):
     values = np.asarray(values, dtype=np.float32)
     if len(values) != len(obj.data.vertices) or not np.isfinite(values).all():
         raise ValueError("Геометрия результата изменилась. Выполните ремонт заново.")
@@ -35,7 +35,17 @@ def attach(obj, values, quality):
     attribute = obj.data.attributes.new(DISTANCE, "FLOAT", "POINT")
     attribute.data.foreach_set("value", values)
     attribute = obj.data.color_attributes.new(name=COLOR, type="FLOAT_COLOR", domain="POINT")
-    attribute.data.foreach_set("color", colors(values, quality).ravel())
+    rgba = colors(values, quality)
+    # A bridge can violate q in the middle of an edge with both endpoints
+    # exactly on the reference. Keep the numeric distance channel untouched.
+    for region in regions:
+        if region["distance_mm"] <= quality:
+            continue
+        position = np.asarray(region["point_mm"])/mm_per_unit
+        found, _, _, face = obj.closest_point_on_mesh(tuple(position))
+        if found and 0 <= face < len(obj.data.polygons):
+            rgba[list(obj.data.polygons[face].vertices)] = (1., 0., .65, 1.)
+    attribute.data.foreach_set("color", rgba.ravel())
     obj["mesh_repair_map_quality_mm"] = quality
     obj["mesh_repair_map_max_mm"] = float(values.max())
     obj.data.update()

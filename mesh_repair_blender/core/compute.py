@@ -160,7 +160,8 @@ class Projector:
                 if len(args) >= 5 and args[4] >= np.finfo(np.float32).max:
                     from .reduction import projection_arrays
                     faces, squared = projection_arrays(args[0], self.mm)
-                    invalid = (faces < 0).any() or (squared < 0).any() or not np.isfinite(squared).all()
+                    invalid = ((faces < 0).any() or (faces >= self.mesh.topology.faceSize()).any()
+                               or (squared < 0).any() or not np.isfinite(squared).all())
                     del faces, squared
                     if invalid:
                         raise RuntimeError('CUDA вернула некорректные проекции.')

@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Mesh Repair",
     "author": "modeco46",
-    "version": (2, 0, 1),
+    "version": (2, 1, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > Sidebar > Mesh Repair",
     "description": "Jewelry mesh repair with native CPU parallelism and CUDA",

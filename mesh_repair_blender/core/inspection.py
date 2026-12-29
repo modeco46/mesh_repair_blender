@@ -34,11 +34,14 @@ def basic_info(mesh, mm):
 
 
 def small_shell_faces(mesh, mm):
-    small = mm.FaceBitSet()
-    for region in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)):
-        if region.count() < 50:
-            small |= region
-    return small
+    from meshlib import mrmeshnumpy as mn
+    labels, count = mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))
+    ids = component_ids(labels)
+    valid = (ids >= 0) & (ids < count)
+    sizes = np.bincount(ids[valid], minlength=count)
+    small = np.zeros(len(ids), bool)
+    small[valid] = sizes[ids[valid]] < 50
+    return mn.faceBitSetFromBools(small)
 
 
 def shell_summary(mesh, mm, *, component_count=None, geometry=None):
@@ -122,6 +125,8 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     report = {'operation': 'check', 'source': str(source), 'units': 'mm', 'checked': True,
             'info': info, 'shells': shells, 'loader': loader, 'warnings': warnings, 'orientation': orientation,
             'acceleration': capabilities(settings.disable_cuda), 'elapsed_seconds': time.monotonic()-started}
+    from . import audit
+    audit.begin(report, mesh, settings)
     if settings.preserve_cavities:
         from .cavities import identify
         identify(mesh, mm, report, geometry=geometry, shells=shells, check_only=True)
@@ -163,9 +168,20 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
                                                     tracker, began + advice.BUDGET_SECONDS - .30, on_valid)
         except Exception as exc:
             report['tolerance_advice']['surface_trial'] = {'status': 'unavailable', 'reason': str(exc)}
+    hint = report['tolerance_advice']
+    if (info.get('self_intersecting_faces') and hint.get('curve') and not settings.strict_tolerance
+            and hint.get('surface_trial', {}).get('status') != 'verified'):
+        from .probe import survey, apply
+        try:
+            stop = min(time.monotonic()+2., began+advice.BUDGET_SECONDS-.30)
+            data = survey(mesh, mm, geometry.get('collisions'), stop)
+            report['tolerance_advice'] = apply(dict(hint), data, settings)
+        except (RuntimeError, ValueError, MemoryError, TimeoutError, IndexError, TypeError) as exc:
+            hint['repair_probe'] = dict(reason=str(exc), complete=False)
     report['tolerance_advice']['elapsed_seconds'] = round(time.monotonic()-began, 3)
     report['elapsed_seconds'] = time.monotonic()-started
     tracker.update(100, 'Проверка завершена')
+    audit.advice(report)
     return report
 
 

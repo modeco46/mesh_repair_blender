@@ -73,7 +73,7 @@ def planar_boundary(mesh, mm, loop, points, quality_mm):
 def coplanar_groups(mesh, loops, mm, quality, max_edges):
     """Find rims on one supported plane of the same body, e.g. the two lips of a tube."""
     from meshlib import mrmeshnumpy as mn
-    if not 2 <= len(loops) <= 32 or mm.MeshComponents.getNumComponents(mm.MeshPart(mesh)) != 1:
+    if not 2 <= len(loops) <= 256 or mm.MeshComponents.getNumComponents(mm.MeshPart(mesh)) != 1:
         return []
     vertices = mn.getNumpyVerts(mesh)
     groups = []
@@ -260,7 +260,7 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
               'patch_self_intersecting_faces': 0, 'details': []}
     target_edge = max(2*quality_mm, .05)
     grouped = set()
-    for group in coplanar_groups(mesh, loops, mm, quality_mm, max_boundary_edges):
+    for group in coplanar_groups(mesh, loops, mm, quality_mm, max(max_boundary_edges, max_patch_faces+2)):
         indices = group['indices']
         grouped.update(indices)  # Never replace a failed ring-shaped cap with separate disks.
         area = float(np.linalg.norm(group['area_vector']))
@@ -297,7 +297,27 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
             continue
         loop = mm.trackRightBoundaryLoop(work.topology, edge)
         if len(loop) > max_boundary_edges:
-            item.update(reason='hole_size_limit', boundary_edges=len(loop))
+            # The general metric fill is expensive on long rims. For a
+            # single supported planar opening use the linear-size 2D lid.
+            item.update(method='long_planar_rim', boundary_edges=len(loop))
+            if len(loops) == 1 and len(loop) <= max_patch_faces+2:
+                try:
+                    from .layered_relief import projected_cap
+                    points = np.array([list(work.orgPnt(e)) for e in loop])
+                    if not planar_boundary(work, mm, loop, points, quality_mm):
+                        raise ValueError('unsupported_plane')
+                    normal = np.linalg.svd(points-points.mean(axis=0), full_matrices=False)[2][-1]
+                    candidate, patch = projected_cap(work, normal, mm)
+                    if patch_collisions(work, candidate, patch, mm).count():
+                        raise ValueError('patch_collision')
+                except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                    item['detail'] = str(exc)
+                else:
+                    work = candidate
+                    report['filled'] += 1
+                    item.update(accepted=True, patch_triangles=patch.count())
+                    continue
+            item.update(reason='hole_size_limit', next_route='per_body_capping')
             report['skipped'] += 1
             continue
         ids = [work.topology.org(e) for e in loop]

@@ -681,7 +681,9 @@ def recommend(mesh, mm, settings, info, geometry, deadline, on_valid=None):
     if info["boundary_loops"] and is_flat_input(verts, faces):
         return fallback("flat")
     numeric_floor = 8 * float(np.spacing(np.float32(np.max(np.abs(verts)))))
-    curve = measure(mesh, mm, info, timer)
+    # Leave time for real defect trials on assemblies. A full source
+    # decimation can otherwise exhaust Check before even measuring a wall.
+    curve = measure(mesh, mm, info, timer, whole_mesh_limit=100000 if info["self_intersecting_faces"] else 500000)
     base, floor = _source_estimate(curve, settings, numeric_floor, _planar_directions(verts, faces))
     base["origin"] = "check"
     if base["status"] == "unavailable":
@@ -702,14 +704,18 @@ def recommend(mesh, mm, settings, info, geometry, deadline, on_valid=None):
     )
     walls = [c for c in constraints if c["kind"] in ("wall", "gap", "rim")]
     hard = min(walls, key=lambda c: c["surface_limit_mm"], default=None)
+    base["wall_limit_mm"] = hard["surface_limit_mm"] if hard else None
     # Never offer a step that bridges a confirmed wall, even when the
     # production floor and the measured wall are mutually incompatible.
-    if hard and maximum_step(hard["surface_limit_mm"]) < floor:
+    if hard and hard["surface_limit_mm"] * (1+2e-6) < floor:
+        option = math.floor(hard["surface_limit_mm"]*10000)/10000
         base["limiting"] = {k: v for k, v in hard.items() if k != "witness"}
         base.update(
             detail_limit_mm=hard["surface_limit_mm"],
             voxel_detail_limit_mm=hard["surface_limit_mm"],
-            status="unavailable",
+            status="conflict",
+            detail_option_mm=option if option >= max(numeric_floor, .0002) else None,
+            production_option_mm=floor,
             reason="wall_floor_conflict",
             surface_mm=None,
         )

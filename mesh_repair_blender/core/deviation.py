@@ -48,7 +48,9 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
     if source.topology.numValidVerts() != len(source.points.vec_):
         source.pack()
     vertices = mn.getNumpyVerts(source)
-    distances = np.zeros(len(vertices), dtype=np.float32)
+    from .policy import DoubleTree
+    oracle = DoubleTree(target)
+    distances = np.zeros(len(vertices), dtype=np.float64)
     unmatched = unmatched_vertices(vertices, target, nearest=nearest)
     total = len(vertices) if unmatched is None else len(unmatched)
     if total:
@@ -61,7 +63,10 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
         ids, squared = projection_arrays(projections, mm)
         if len(squared) != len(points) or (ids < 0).any() or not np.isfinite(squared).all():
             raise RuntimeError('Не удалось вычислить карту отклонения: отсутствует проекция на поверхность.')
-        distances[block] = np.sqrt(np.maximum(squared, 0))
+        values = np.sqrt(np.maximum(squared.astype(float), 0))
+        if projector.gpu:
+            oracle.guard_cuda(vertices[block], ids, values, quality_mm)
+        distances[block] = values
         if nearest is not None:
             nearest[block] = ids
         progress((start+len(squared))/total)
@@ -69,8 +74,9 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
         progress(1.)
     threshold = quality_mm
     inside = inside_flags(vertices, distances, target, mm, quality_mm)
+    oracle.confirm(vertices, distances, quality_mm, exterior=~inside)
     classified = True
-    outer = np.where(inside, 0, distances).astype(np.float32)     # internal source vertices do not count
+    outer = np.where(inside, 0, distances)     # internal source vertices do not count
     count = min(10, len(distances))
     top = np.argpartition(outer, len(outer)-count)[-count:]
     top = top[np.argsort(-outer[top], kind='stable')]
@@ -79,11 +85,11 @@ def source_deviation(source, target, mm, quality_mm, map_path, acceleration=None
     try:
         if map_path is not None:
             with open(map_path, 'wb') as stream:
-                np.savez(stream, vertices=vertices, distances_mm=outer, all_distances_mm=distances,
+                np.savez(stream, vertices=vertices, distances_mm=outer.astype(np.float32), all_distances_mm=distances.astype(np.float32),
                          interior=inside, threshold_mm=threshold)
     except OSError as exc:
         error = str(exc)
-    result = {'heatmap_error': error, 'mode': 'measured_not_proven', 'direction': 'source_vertices_to_result_surface',
+    result = {'cpu_double_samples': oracle.confirmed, 'heatmap_error': error, 'mode': 'measured_not_proven', 'direction': 'source_vertices_to_result_surface',
             'exact_vertex_matches': len(vertices)-total,
             'max_deviation_mm': float(outer.max()), 'max_deviation_all_mm': float(distances.max()),
             'warning_threshold_mm': threshold, 'interior_classified': classified,

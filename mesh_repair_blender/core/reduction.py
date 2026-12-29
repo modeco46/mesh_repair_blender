@@ -12,7 +12,7 @@ import numpy as np
 from .compute import Projector, component_ids, cpu_count
 
 
-SURFACE_SEED_SCALE = .475
+SURFACE_SEED_SCALE = .95/2
 
 
 def collision_hotspots(candidate, collisions):
@@ -405,7 +405,8 @@ def verify_retriangulation_bound(reference, candidate, tolerance, mm, accelerati
         check_deadline(deadline)
         return True
 
-    keys, meshes = [], []
+    from .canonical import changed as changed_faces
+    meshes = []
     for mesh in (reference, candidate):
         check_deadline(deadline)
         if not 0 < mesh.topology.numValidFaces() <= 1_000_000:
@@ -416,17 +417,12 @@ def verify_retriangulation_bound(reference, candidate, tolerance, mm, accelerati
         xyz = mn.getNumpyVerts(packed)
         if not np.isfinite(xyz).all():
             return {'verified': False, 'reason': 'non_finite_coordinates'}
-        triangles = np.ascontiguousarray(xyz[mn.getNumpyFaces(packed.topology)])
-        triangles[triangles == 0] = 0.  # canonicalise signed zero
-        width = triangles.dtype.itemsize*3
-        vertices = triangles.view(f'V{width}').reshape(-1, 3)
-        vertices.sort(axis=1)
-        keys.append(vertices.view(f'V{width*3}').ravel())
+    differences = changed_faces(*meshes)
     checks = []
     upper = 0.
     for src, dst in ((0, 1), (1, 0)):
         check_deadline(deadline)
-        changed = ~np.isin(keys[src], keys[dst])
+        changed = differences[src]
         count = int(changed.sum())
         if not count:
             continue
@@ -541,6 +537,8 @@ def verify_surface_bound(reference, candidate, tolerance, progress=lambda value:
         source_faces, source_verts = faces[direction], vertices[direction]
         target_faces, target_verts = faces[1 - direction], vertices[1 - direction]
         projector = Projector(meshes[1 - direction], mm, acceleration, emit)
+        from .policy import DoubleTree
+        oracle = DoubleTree(meshes[1-direction])
         batch_size = 16384
         neighbors = face_neighbors(target_faces)
 
@@ -558,12 +556,13 @@ def verify_surface_bound(reference, candidate, tolerance, progress=lambda value:
                 projector.findProjections(projections, mn.fromNumpyArray(centers), None, None,
                                           float(np.finfo(np.float32).max), 0)
                 ids, distances = projection_arrays(projections, mm)
-                measured_maximum = max(measured_maximum, math.sqrt(float(distances.max())))
+                errors = oracle.confirm(tris.mean(axis=1), np.sqrt(distances.astype(float)), tolerance)
+                measured_maximum = max(measured_maximum, float(errors.max()))
                 if (ids < 0).any() or (ids >= len(target_faces)).any():
                     return {'verified': False, 'reason': 'projection_failed'}
                 # A sampled violation may safely reject a proposal; samples alone
                 # are never used to ACCEPT it.
-                if (distances > tolerance * tolerance).any():
+                if (errors > tolerance).any():
                     return {'verified': False, 'reason': 'sample_exceeds_tolerance', 'checked_subtriangles': checked,
                             'max_deviation_mm': measured_maximum}
                 bounds = triangle_upper_bounds(tris, target_verts[target_faces[ids]])
@@ -731,6 +730,10 @@ def _project_max(source, target, mm, cache, reuse):
         projector = Projector(target, mm, report)
         if reuse:
             cache['reference'] = projector
+    from .policy import DoubleTree
+    oracle = getattr(projector, 'oracle', None)
+    if oracle is None:
+        oracle = projector.oracle = DoubleTree(target)
     peak = 0.
     for start in range(0, len(vertices), 131072):
         batch = mn.fromNumpyArray(np.ascontiguousarray(vertices[start:start+131072], dtype=np.float32))
@@ -740,12 +743,12 @@ def _project_max(source, target, mm, cache, reuse):
         if (len(faces) != len(batch) or (faces < 0).any() or (squared < 0).any()
                 or not np.isfinite(squared).all()):
             return None
-        peak = max(peak, float(squared.max()))
-    if projector.gpu:
-        # CPU resolves decisions close to the target or either tolerance limit.
-        ratio = math.sqrt(peak)/cache['quality']
-        if any(abs(ratio - band) < .025 for band in (.95, 1., 1.12)):
-            return None
+        xyz = vertices[start:start+len(squared)]
+        verified = np.sqrt(squared.astype(float))
+        if projector.gpu:
+            oracle.guard_cuda(xyz, faces, verified, cache['quality'])
+        oracle.confirm(xyz, verified, cache['quality'])
+        peak = max(peak, float(verified.max())**2)
     return peak
 
 

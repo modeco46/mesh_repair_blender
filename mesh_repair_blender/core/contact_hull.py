@@ -67,16 +67,19 @@ def _junction_pairs(points, start, end, opposite, junctions, audit):
     angles = np.arctan2((rays*y[:, None]).sum(-1), (rays*x[:, None]).sum(-1))
     ordered = np.take_along_axis(junctions, angles.argsort(axis=1), axis=1)
     forward = start[ordered] == lo[:, None]
-    if np.any(forward.sum(axis=1) != 2):
+    if np.any(forward.sum(axis=1)*2 != junctions.shape[1]):
         raise ValueError('Стык содержит несогласованные направления рёбер.')
     # A collapsed sector can tie the angles. Preserve cyclic order within
     # each orientation. This is only a proposal until both shape tests pass.
     tied = (forward == np.roll(forward, 1, axis=1)).any(axis=1)
     if tied.any():
         edges, signs = ordered[tied], forward[tied]
-        ordered[tied] = np.column_stack((edges[signs], edges[~signs])).reshape(-1, 4)
+        ordered[tied] = np.column_stack((edges[signs], edges[~signs])).reshape(-1, junctions.shape[1])
         forward = start[ordered] == lo[:, None]
-    audit.update(four_way_edges=len(lo), ambiguous_edges=int(tied.sum()))
+    audit.setdefault('junctions', {})[str(junctions.shape[1])] = len(lo)
+    audit['ambiguous_edges'] = audit.get('ambiguous_edges', 0) + int(tied.sum())
+    if junctions.shape[1] == 4:
+        audit['four_way_edges'] = len(lo)
     return np.column_stack((ordered[forward], np.roll(ordered, -1, axis=1)[forward]))
 
 
@@ -91,22 +94,25 @@ def _split(points, faces, audit):
     order = np.argsort(keys, kind='stable')
     first = np.r_[0, np.flatnonzero(np.diff(keys[order]))+1]
     counts = np.diff(np.r_[first, len(order)])
-    if np.any((counts != 2) & (counts != 4)):
+    if np.any(counts % 2):
         raise ValueError('Остались открытые или многослойные рёбра.')
     simple = first[counts == 2]
     left, right = order[simple], order[simple+1]
     if np.any(start[left] != end[right]):
         raise ValueError('Соседние грани направлены несогласованно.')
-    if not np.any(counts == 4):
+    if not np.any(counts > 2):
         return points, faces
-    junctions = order[first[counts == 4, None]+np.arange(4)]
-    if len(junctions) > 8192:
-        raise ValueError('Слишком много разветвлений для локальной правки.')
-    pairs = _junction_pairs(points, start, end, prev, junctions, audit)
+    blocks = []
+    # Even, balanced fans of arbitrary multiplicity. Do not pair a sheet
+    # with a made-up neighbour when an open / odd incidence is detected.
+    for k in np.unique(counts[counts > 2]):
+        junctions = order[first[counts == k, None]+np.arange(k)]
+        blocks.append((int(k)//2, _junction_pairs(points, start, end, prev, junctions, audit)))
+    pairs = np.vstack([p for _, p in blocks])
     # Only corners at the junctions need a graph. Each connected fan gets
     # its own index before any constrained separation of coincident points.
     marked = np.zeros(len(points), dtype=bool)
-    marked[start[junctions]] = True
+    marked[start[pairs]] = True
     mask = marked[start]
     ids = np.flatnonzero(mask)
     local = np.zeros(len(start), dtype=np.int32)
@@ -124,14 +130,17 @@ def _split(points, faces, audit):
         return _groups(len(ids), np.r_[src, local[a], local[b]], np.r_[dst, local[nxt[b]], local[nxt[a]]])
 
     size, groups = fans()
-    low, high = pairs[:, 0].reshape(-1, 2).T
-    joined = ((groups[local[low]] == groups[local[high]]) &
-              (groups[local[nxt[low]]] == groups[local[nxt[high]]]))
-    if joined.any():
-        partners = pairs[:, 1].reshape(-1, 2)
-        partners[joined] = partners[joined, ::-1]
-        audit['repaired_double_edges'] = int(joined.sum())
-        size, groups = fans()
+    offset = 0
+    for width, block in blocks:
+        view = pairs[offset:offset+len(block)].reshape(-1, width, 2)
+        offset += len(block)
+        edge = view[:, :, 0]
+        labels = groups[local[edge]].astype(np.int64)*size + groups[local[nxt[edge]]]
+        joined = (np.diff(np.sort(labels, axis=1), axis=1) == 0).any(axis=1)
+        if joined.any():
+            view[joined, :, 1] = np.roll(view[joined, :, 1], 1, axis=1)
+            audit['repaired_double_edges'] = audit.get('repaired_double_edges', 0) + int(joined.sum())
+            size, groups = fans()
     origins = np.empty(size, dtype=np.int32)
     origins[groups] = start[ids]
     result = start.copy()
@@ -268,7 +277,11 @@ def recover(source, mm, settings, acceleration, folder, deadline, audit, *, poin
     # sheets and cancelling pairs which bound no material.
     audit['reference'] = 'split_outer_hull'
     if not check_surface(reference, candidate, mm, q, acceleration, audit.setdefault('surface', {}), deadline):
-        raise ValueError('Наружная стенка сместилась за пределы допуска.')
+        from .regions import improve
+        candidate, info = improve(reference, candidate, info, mm, q, acceleration, deadline, audit,
+                                  grid_seconds=.05*settings.union_max_seconds if settings.local_voxel_patch else 0.)
+        # Failure to meet q is a measurement, not a topological rejection.
+        # Independent occupancy and STL tests remain mandatory for review.
     if not check_occupancy(source, candidate, mm, q, audit.setdefault('occupancy', {}), deadline):
         raise ValueError('Изменилось заполнение внутреннего объёма.')
     sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(candidate)))

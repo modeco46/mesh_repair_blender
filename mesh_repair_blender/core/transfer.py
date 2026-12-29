@@ -12,6 +12,30 @@ def indexable(mesh, mm):
     return not (mm.hasMultipleEdges(mesh.topology) or mm.findInnerVertsOfDegree(mesh.topology, 2).any())
 
 
+def stable_faces(vertices, faces):
+    """Preserve winding and all coordinates, avoid Newell float cancellation in BMesh."""
+    from .canonical import ordered_faces, ranks_for
+    ranks = ranks_for(vertices)[0]
+    faces = ordered_faces(faces, ranks)[0]
+    rotations = 0
+    for start in range(0, len(faces), 65536):
+        block = faces[start:start+65536]
+        tri = vertices[block]
+        nxt = tri[:, (1, 2, 0)]
+        terms = (tri-nxt)*(tri+nxt)[:, :, (1, 2, 0)]
+        # Blender accumulates p0->p1, p1->p2, p2->p0 in binary32.
+        bad = np.flatnonzero(~np.any(terms.sum(axis=1), axis=1))
+        for shift in (1, 2):
+            if not len(bad):
+                break
+            good = np.any(np.roll(terms[bad], -shift, axis=1).sum(axis=1), axis=1)
+            chosen = bad[good]
+            block[chosen] = np.roll(block[chosen], -shift, axis=1)
+            rotations += len(chosen)
+            bad = bad[~good]
+    return faces, rotations
+
+
 def write_indexed_mesh(mesh, paths):
     from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
@@ -20,7 +44,7 @@ def write_indexed_mesh(mesh, paths):
         raise ValueError('Остались кратные рёбра или двойные грани. Blender не сможет сохранить связность сетки.')
     # Native Vector3f coordinates are promoted to float64 by the NumPy binding.
     vertices = np.asarray(mn.getNumpyVerts(mesh), dtype=np.float32)
-    faces = mn.getNumpyFaces(mesh.topology)
+    faces, rotations = stable_faces(vertices, mn.getNumpyFaces(mesh.topology))
     created = []
     try:
         for path, data in zip(paths, (vertices, faces)):
@@ -44,4 +68,4 @@ def write_indexed_mesh(mesh, paths):
             path.unlink(missing_ok=True)
         raise
     return {'format': 'indexed_arrays', 'exact_roundtrip': True, 'unique_edges_and_faces': True,
-            'vertices': len(vertices), 'triangles': len(faces)}
+            'vertices': len(vertices), 'triangles': len(faces), 'newell_rotations': rotations}

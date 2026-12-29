@@ -19,7 +19,7 @@ if VENDOR_DIR.is_dir():
 
 _DLL_HANDLES = []
 if os.name == "nt" and hasattr(os, "add_dll_directory"):
-    for directory in (VENDOR_DIR, VENDOR_DIR / "meshlib"):
+    for directory in (VENDOR_DIR, VENDOR_DIR / "meshlib", VENDOR_DIR / "bin"):
         if directory.is_dir():
             _DLL_HANDLES.append(os.add_dll_directory(str(directory)))
 

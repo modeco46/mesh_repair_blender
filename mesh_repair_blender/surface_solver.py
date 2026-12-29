@@ -27,7 +27,21 @@ def manifold_union(vertices, faces, groups):
         if body.status() != md.Error.NoError or body.is_empty() or not body.volume() > 0:
             raise ValueError('invalid_solid_operand')
         parts.append(body)
-    result = md.Manifold.batch_boolean(parts, md.OpType.Add)
+    import heapq
+    def entry(part, serial):
+        bounds = np.array(part.bounding_box())
+        return (float(np.prod(bounds[3:]-bounds[:3])), tuple(bounds), serial, part)
+    queue = [entry(part, i) for i, part in enumerate(parts)]
+    heapq.heapify(queue)
+    serial = len(parts)
+    while len(queue) > 1:
+        left, right = heapq.heappop(queue)[-1], heapq.heappop(queue)[-1]
+        combined = left + right
+        if combined.status() != md.Error.NoError or combined.is_empty():
+            raise ValueError('invalid_partial_union')
+        heapq.heappush(queue, entry(combined, serial))
+        serial += 1
+    result = queue[0][-1]
     if result.status() != md.Error.NoError or result.is_empty():
         raise ValueError('invalid_solid_union')
     data = result.to_mesh64()

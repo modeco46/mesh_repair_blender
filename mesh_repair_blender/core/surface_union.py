@@ -813,7 +813,7 @@ def _review_candidate(references, source, candidate, info, attempt, check, mm, q
     prior = references.get('review')
     if not prior or peak < prior[2]['max_mm']:
         references['review'] = candidate, info, dict(surface, max_mm=peak, level='OVER', accepted=False,
-                                                     bound_valid=False, method=attempt['method'])
+                                                     bound_valid=False, method=attempt['method'], attempt_index=attempt.get('index'))
 
 
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, references=None, *, supported_rims=False, _group=False):
@@ -915,7 +915,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                 break  # The caller tracks exposed cap faces in the full arrangement.
             parts.clear()
         after = None
-        attempt = {'method': route, 'accepted': False}
+        attempt = {'method': route, 'accepted': False, 'index': len(item['attempts'])}
         item['attempts'].append(attempt)
         try:
             if time.monotonic() >= deadline:

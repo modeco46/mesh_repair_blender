@@ -95,3 +95,35 @@ def test_assembly_reuses_exterior_once_and_honors_strict_tolerance(tmp_path, mon
     else:
         assert report['surface_union']['method'] == 'contact_hull'
         assert engine.valid(info) and 'exterior' in refs
+
+
+@pytest.mark.parametrize('shift,copies', [((1, 1, 0), 1), ((1, 1, 1), 36)])
+def test_colliding_initial_move_rolls_back_whole_site_and_recovers(shift, copies, monkeypatch):
+    """A colliding first move must still reach the constrained fan search."""
+    mesh = mm.Mesh()
+    for i in range(copies):
+        pair = touching_boxes(shift)[0]
+        pair.transform(mm.AffineXf3f.translation(mm.Vector3f(3*(i % 6), 3*(i//6), 0)))
+        mesh.addMesh(pair)
+    original = mn.getNumpyVerts(mesh).copy()
+    q = .02
+
+    def cross_contacts(trial, params):
+        # Move the two sides into each other at a shared edge or corner.
+        for v in params.region:
+            direction = 1 if int(v) % 16 < 8 else -1
+            trial.points[v] += mm.Vector3f(*shift) * (direction*.5*params.maxInitialDist)
+        trial.invalidateCaches()
+        assert mm.findSelfCollidingTrianglesBS(mm.MeshPart(trial)).count() >= 2*copies
+
+    monkeypatch.setattr(mm, 'relax', cross_contacts)
+    report = {}
+    out = hull._separate(mesh, mm, engine.Settings(q), time.monotonic()+20, report)
+    if copies > 1:
+        assert report['batch_rejection'] and report['local_fan_vertices'] > 64
+        assert sum(report['rolled_back_sites']) >= copies
+        assert 0 < report['retry_step_mm'] <= 8*np.spacing(np.float32(abs(original).max()))
+    assert report['displacement']['verified']
+    assert np.array_equal(original, mn.getNumpyVerts(mesh))
+    assert not mm.findCloseVertices(out, 0.).any()
+    assert engine.valid(engine.diagnostics(out, mm))

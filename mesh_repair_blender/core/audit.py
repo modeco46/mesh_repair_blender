@@ -44,6 +44,11 @@ def finish(report, settings):
     union = report.get('surface_union', {})
     attempts = union.get('attempts', [])
     chosen = next((a for a in attempts if a.get('accepted')), attempts[-1] if attempts else {})
+    # A later unsuccessful method must not hide the measurements and
+    # rollback history of the actual candidate shown in Blender.
+    review_index = (report.get('review') or {}).get('attempt_index')
+    if review_index is not None and 0 <= review_index < len(attempts):
+        chosen = attempts[review_index]
     hull = chosen.get('contact_hull', {})
     seam = hull or chosen.get('seams', {}) or union.get('fine_contacts', {})
     after = union.get('after_reduction', {})

@@ -49,7 +49,7 @@ def _split(mesh, regions, mm, q, log):
         old = mm.FaceId(face)
         touched = [old]
         new = trial.topology.faceSize()
-        if weights.min() < 1e-6:
+        if weights.min() <= 1e-6:
             i, j = faces[face][weights > 1e-6]
             e = trial.topology.findEdge(mm.VertId(int(i)), mm.VertId(int(j)))
             if not e.valid():
@@ -57,20 +57,34 @@ def _split(mesh, regions, mm, q, log):
             touched = [trial.topology.left(e), trial.topology.right(e)]
             if not all(f.valid() for f in touched):
                 continue
-            trial.splitEdge(e, pos)
+            added = trial.topology.dest(trial.splitEdge(e, pos))
         else:
-            trial.splitFace(old, pos)
+            added = trial.splitFace(old, pos)
         for f in touched:
             used.update(map(int, mesh.topology.getTriVerts(f)))
         # Children can appear in either order in MeshLib. Check them against
         # the original face that shares the unmodified edge.
+        children = []
         for f in touched + [mm.FaceId(i) for i in range(new, trial.topology.faceSize())]:
             corners = set(map(int, trial.topology.getTriVerts(f)))
             parent = max(touched, key=lambda p: len(corners.intersection(map(int, mesh.topology.getTriVerts(p)))))
-            normal = trial.dirDblArea(f)
-            if normal.length() < .005*q*q or mm.dot(normal, mesh.dirDblArea(parent)) <= 0:
-                raise ValueError('split_area_or_flip')
-        log['insertions'].append(dict(face=face, position_mm=xyz.tolist()))
+            children.append((f, mesh.dirDblArea(parent)))
+        # A projection onto a neighbouring wall can lie outside a thin
+        # triangle. Backtrack along the projection segment without moving
+        # any original vertex. Validate the actual rounded child normals.
+        origin = np.asarray(hit['projection_mm'] if reverse else hit['point_mm'])
+        for fraction in (1., .75, .5, .25, .125, .0625):
+            if fraction < 1.:
+                trial.points[added] = mm.Vector3f(*(origin + fraction*(xyz-origin)))
+            for child, old_normal in children:
+                normal = trial.dirDblArea(child)
+                if normal.length() < .005*q*q or mm.dot(normal, old_normal) <= 0:
+                    break
+            else:
+                break
+        else:
+            raise ValueError('split_area_or_flip')
+        log['insertions'].append(dict(face=face, position_mm=list(trial.points[added]), fraction=fraction))
     if not log['insertions']:
         raise ValueError('no_unambiguous_split')
     trial.invalidateCaches()

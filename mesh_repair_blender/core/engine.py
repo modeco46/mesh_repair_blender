@@ -1656,11 +1656,13 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
             rejected, hits = failed_patch
             failed_patch = None
             last = summary['attempts'][-1]
-            # Budget the hotspot search and up to two protected passes.
-            # A fixed three-second cutoff made the same geometry select a
-            # much denser result on a busy or less powerful machine.
+            # Contact hulls use one QEM pass. Reserve that single pass,
+            # then recheck the actual remaining budget after locating defects.
+            # Reserving three passes up front sent busy machines straight
+            # into a much more expensive series of unprotected retries.
             remaining = EXTRA_SECONDS - report.get('adaptive_repair', {}).get('elapsed_seconds', 0.)
-            if (3*last['elapsed_seconds'] < remaining and
+            estimate = (1 if contact_hull else 3)*last['elapsed_seconds']
+            if (estimate < remaining and
                     ((last.get('reason') == 'self_intersections' and 0 < hits.count() <= 64) or
                      last.get('reason') == 'sample_exceeds_tolerance')):
                 with retry(report, 'protect_features') as (trial, stop):
@@ -1702,7 +1704,9 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                                     candidate, info, item = propose(last['error_scale'], 'protected_surface',
                                                                     protect_contacts=True)
                             failed_patch = None
-                            if candidate is not None and time.monotonic() < stop:
+                            # The budget limits new work. Never throw away a
+                            # fully validated result already paid for.
+                            if candidate is not None:
                                 best = candidate, info, item
                                 trial['accepted'] = True
                                 summary['search_stop'] = 'accepted_protected_surface'
@@ -2084,7 +2088,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.0',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.1',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})

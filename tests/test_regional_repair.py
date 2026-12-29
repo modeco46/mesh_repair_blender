@@ -237,3 +237,40 @@ def test_surface_excess_does_not_go_to_voxels_or_an_unverified_trial(tmp_path, m
     with pytest.raises(engine.SurfaceUnavailable):
         engine.run(path, settings=settings, work_dir=tmp_path/'trial', surface_only=True,
                    array_output=(tmp_path/'v2.npy', tmp_path/'f2.npy'))
+
+
+@pytest.mark.parametrize('edge', [False, True])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_projection_past_rim_backtracks_without_flipping_children(edge, reverse):
+    mesh = mm.makeCube()
+    vertices = mn.getNumpyVerts(mesh).copy()
+    face = mn.getNumpyFaces(mesh.topology)[0]
+    triangle = vertices[face]
+    bary = np.array([0., .5, .5] if edge else [1./3]*3)
+    outside = np.array([0., -.16, 1.16] if edge else [-.15, .575, .575])
+    start, target = bary @ triangle, outside @ triangle
+    hit = dict(face=0, target_face=0, barycentric=bary, distance_mm=float(np.linalg.norm(target-start)),
+               direction='exterior_to_result' if reverse else 'result_to_input',
+               point_mm=target if reverse else start, projection_mm=start if reverse else target)
+    log = {}
+    trial = regions._split(mesh, [hit], mm, .5, log)
+    fraction = log['insertions'][0]['fraction']
+    assert 0 < fraction < 1
+    assert np.allclose(log['insertions'][0]['position_mm'], start+fraction*(target-start))
+    assert np.array_equal(mn.getNumpyVerts(trial)[:len(vertices)], vertices)
+    assert np.array_equal(mn.getNumpyVerts(mesh), vertices)
+    assert engine.valid(engine.diagnostics(trial, mm))
+    assert trial.volume() == pytest.approx(mesh.volume(), abs=1e-6)
+
+
+def test_review_audit_keeps_rounds_when_later_operand_attempt_fails():
+    from mesh_repair_blender.core import audit
+    report = dict(schema=2, surface_union=dict(attempts=[
+        dict(method='exterior_arrangement', contact_hull=dict(
+            rounds=[dict(op='OP-6', accepted=True), dict(op='OP-7', accepted=False)],
+            occupancy=dict(disagreements=0))),
+        dict(method='repair_operands', accepted=False)]),
+        review=dict(attempt_index=0, max_mm=.0021, regions=[]), requires_confirmation=True)
+    audit.finish(report, engine.Settings(.002))
+    assert [r['op'] for r in report['rounds']] == ['OP-6', 'OP-7']
+    assert report['occupancy']['disagreements'] == 0

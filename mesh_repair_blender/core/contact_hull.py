@@ -7,6 +7,7 @@ in double precision, then validate the actual float32 solid.
 """
 from pathlib import Path
 import tempfile
+import time
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -217,12 +218,31 @@ def _separate(mesh, mm, settings, deadline, audit):
     if contacts.count() > 8192:
         raise ValueError('Слишком много совпадающих вершин на стыках.')
     affected = mm.getIncidentFaces(mesh.topology, contacts)
-    candidate = _relax_contacts(mesh, mm, contacts, settings, audit, affected)
+    try:
+        # Keep the established solution if it works. Even a one-ULP
+        # difference at a contact can change the subsequent QEM order.
+        candidate = _relax_contacts(mesh, mm, contacts, settings, audit, affected)
+    except ValueError as exc:
+        # The batch move failed. Start again on the untouched mesh, limit
+        # movement by coordinate precision and let the site solver below
+        # handle the remaining intersections together with their neighbours.
+        check_deadline(deadline)
+        box = mesh.computeBoundingBox()
+        magnitude = max(abs(v) for v in (*box.min, *box.max))
+        spacing = float(np.spacing(np.float32(magnitude)))
+        step = min(.001*settings.quality_mm, 8*spacing)
+        audit.update(batch_rejection=str(exc), retry_step_mm=step)
+        relax = mm.MeshRelaxParams()
+        relax.region, relax.iterations, relax.force = contacts, 1, .25
+        relax.limitNearInitial, relax.maxInitialDist = True, step
+        candidate = mm.Mesh(mesh)
+        mm.relax(candidate, relax)
     # Moving just one of two incident fans can invert a thin triangle.
     # Roll back the entire contact and its newly intersecting neighbours.
     groups = {}
     for v in contacts:
         groups.setdefault(tuple(mesh.points[v]), []).append(v)
+    rolled_back = audit['rolled_back_sites'] = []
     for _ in range(8):
         check_deadline(deadline)
         bad = mm.findSelfCollidingTrianglesBS(mm.MeshPart(candidate))
@@ -233,6 +253,12 @@ def _separate(mesh, mm, settings, deadline, audit):
         if not bad.any():
             break
         sites = {tuple(mesh.points[v]) for v in mm.getIncidentVerts(mesh.topology, bad) & contacts}
+        sites.intersection_update(groups)
+        if not sites:
+            # A zero-area triangle can only open after separating its
+            # coincident fans. The local solver and final checks own it.
+            break
+        rolled_back.append(len(sites))
         for key in sites:
             for v in groups.pop(key, ()):
                 candidate.points[v] = mesh.points[v]
@@ -240,8 +266,11 @@ def _separate(mesh, mm, settings, deadline, audit):
     remaining = mm.findCloseVertices(candidate, 0.)
     audit['local_fan_vertices'] = remaining.count()
     if remaining.any():
-        candidate = (_separate_local_fans(candidate, remaining, mm, settings.quality_mm, deadline)
-                     if remaining.count() <= 64 else None)
+        # Several independent contacts can all need one neighbouring
+        # float. Bound the extra work on large sets instead of rejecting
+        # every site just because the total exceeds the small-set limit.
+        stop = min(deadline, time.monotonic()+3.) if remaining.count() > 64 else deadline
+        candidate = _separate_local_fans(candidate, remaining, mm, settings.quality_mm, stop)
     if candidate is None or not _contact_faces_preserved(mesh, candidate, affected, mm):
         raise ValueError('Не удалось развести стенки с сохранением ориентации.')
     proof = audit['displacement'] = vertex_displacement_bound(mesh, candidate, settings.quality_mm*.01)

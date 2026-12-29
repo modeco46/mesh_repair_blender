@@ -126,7 +126,8 @@ def test_larger_step_is_only_a_verified_suggestion_and_honours_detail_limits():
     assert len(job['adaptive_repair']['attempts']) == 3 and settings.quality_mm == .01
 
 
-def test_protected_probe_uses_repaired_reference_and_keeps_nominal_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize('busy_contact', [False, True])
+def test_protected_probe_uses_repaired_reference_and_keeps_nominal_limit(tmp_path, monkeypatch, busy_contact):
     mesh = cube()
     params = mm.SubdivideSettings()
     params.maxEdgeLen = .25
@@ -135,11 +136,20 @@ def test_protected_probe_uses_repaired_reference_and_keeps_nominal_limit(tmp_pat
     original = engine.diagnostics(mesh, mm)
     job = dict(audit(), after=original, warnings=[], steps=[], algorithm='surface_repair')
     seen = []
+    now = [10.]
+    if busy_contact:
+        job['surface_union'] = dict(method='contact_hull')
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        monkeypatch.setattr(engine, 'time', clock)
+        monkeypatch.setattr(adaptive, 'time', clock)
 
     def propose(source, sdk, settings, tracker, **options):
         assert source is mesh
         frozen = options.get('frozen_points')
         seen.append(bool(frozen))
+        # First pass fits the budget once but not three times. A slowdown
+        # after scheduling the verified retry must not erase that result.
+        now[0] += 21. if frozen else 8.
         if frozen:
             assert options['single_pass']
         candidate = cube()
@@ -151,7 +161,7 @@ def test_protected_probe_uses_repaired_reference_and_keeps_nominal_limit(tmp_pat
     monkeypatch.setattr(reduction, 'propose_reduction', propose)
     result = engine.simplify_attempts(mesh, None, mm, engine.Settings(.01, simplify_curved=True),
                                      engine.Progress(lambda _: None), job, lambda _: None, tmp_path)
-    assert seen == [False, False, True]
+    assert seen == ([False, True] if busy_contact else [False, False, True])
     assert job['simplification']['search_stop'] == 'accepted_protected_surface'
     assert job['simplification']['verification']['max_deviation_mm'] <= .01
     assert engine.valid(engine.diagnostics(result, mm))

@@ -42,6 +42,13 @@ def ranks_for(points):
 def signature(mesh):
     from meshlib import mrmeshnumpy as mn
     v, f = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
+    return ordered_snapshot(v, f)[1]
+
+
+def ordered_snapshot(v, f):
+    # The hash and the indexed export must refer to the exact same order.
+    # BMesh can still cycle a triangle's corners afterwards without changing it.
+    v = np.asarray(v, dtype=np.float64)
     ranks, unique, origin, step, lattice = ranks_for(v)
     faces, _ = ordered_faces(f, ranks)
     h = hashlib.sha256()
@@ -50,7 +57,7 @@ def signature(mesh):
     # A grid hash alone cannot distinguish sub-cell movement or prove equality.
     h.update(np.asarray(v[unique]+0., '<f8'))
     h.update(np.ascontiguousarray(ranks[faces], dtype='<i8'))
-    return h.hexdigest(), dict(origin_mm=origin.tolist(), step_mm=step, bits=38)
+    return faces, (h.hexdigest(), dict(origin_mm=origin.tolist(), step_mm=step, bits=38))
 
 
 def changed(source, result):

@@ -12,11 +12,12 @@ def indexable(mesh, mm):
     return not (mm.hasMultipleEdges(mesh.topology) or mm.findInnerVertsOfDegree(mesh.topology, 2).any())
 
 
-def stable_faces(vertices, faces):
+def stable_faces(vertices, faces, canonical=None):
     """Preserve winding and all coordinates, avoid Newell float cancellation in BMesh."""
-    from .canonical import ordered_faces, ranks_for
-    ranks = ranks_for(vertices)[0]
-    faces = ordered_faces(faces, ranks)[0]
+    from .canonical import ordered_snapshot
+    faces, (digest, grid) = ordered_snapshot(vertices, faces)
+    if canonical is not None:
+        canonical.update(sha256_out=digest, output_grid=grid)
     rotations = 0
     for start in range(0, len(faces), 65536):
         block = faces[start:start+65536]
@@ -36,7 +37,7 @@ def stable_faces(vertices, faces):
     return faces, rotations
 
 
-def write_indexed_mesh(mesh, paths):
+def write_indexed_mesh(mesh, paths, *, canonical=None):
     from meshlib import mrmeshpy as mm, mrmeshnumpy as mn
 
     mesh.pack()
@@ -44,7 +45,7 @@ def write_indexed_mesh(mesh, paths):
         raise ValueError('Остались кратные рёбра или двойные грани. Blender не сможет сохранить связность сетки.')
     # Native Vector3f coordinates are promoted to float64 by the NumPy binding.
     vertices = np.asarray(mn.getNumpyVerts(mesh), dtype=np.float32)
-    faces, rotations = stable_faces(vertices, mn.getNumpyFaces(mesh.topology))
+    faces, rotations = stable_faces(vertices, mn.getNumpyFaces(mesh.topology), canonical)
     created = []
     try:
         for path, data in zip(paths, (vertices, faces)):

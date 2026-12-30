@@ -66,6 +66,7 @@ def finish(report, settings):
                              duplicate_faces=orientation.get('removed_duplicate_faces', 0),
                              slivers=orientation.get('removed_degenerate_faces', 0),
                              fins=orientation.get('removed_fins', {}),
+                             nested_solids=report.get('nested_solids', {}),
                              shells=report.get('removed_shells', []))
     report['timings'] = {}
     for stage in report.get('stage_timings', []):

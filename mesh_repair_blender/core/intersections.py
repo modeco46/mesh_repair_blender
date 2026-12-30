@@ -51,12 +51,95 @@ def check(mesh, audit):
     return ids
 
 
-def validate(source, mesh, info, mm, settings, report):
-    """Try local contraction only on confirmed collisions, then repeat both checks."""
+def _region(mesh, hits, mm, rings):
     from meshlib import mrmeshnumpy as mn
+    mask = np.zeros(mesh.topology.faceSize(), dtype=bool)
+    mask[hits] = True
+    region = mn.faceBitSetFromBools(mask)
+    mm.expand(mesh.topology, region, rings)
+    return region
+
+
+def _local_hits(mesh, region):
+    """A proposal screen only. A clean patch never exempts the rest of the mesh."""
+    from meshlib import mrmeshnumpy as mn
+    selected = region & mesh.topology.getValidFaces()
+    rows = np.flatnonzero(mn.getNumpyBitSet(selected))
+    if not len(rows):
+        return rows
+    triangles = mn.getNumpyFaces(mesh.topology)[rows]
+    points, inverse = np.unique(triangles.ravel(), return_inverse=True)
+    v = np.ascontiguousarray(mn.getNumpyVerts(mesh)[points], dtype=np.float64)
+    pairs = _pairs(v, inverse.reshape(-1, 3))
+    return rows[np.unique(pairs)]
+
+
+def _proposals(mesh, hits, mm, q, audit, acceleration):
+    from .reduction import verify_local_surface_bound, vertex_displacement_bound
+    from .surface_union import _contact_faces_preserved
+
+    window = _region(mesh, hits, mm, 4)
+    if window.count() > 65536:
+        return
+    if len(hits) <= 64:
+        region = _region(mesh, hits, mm, 1)
+        params = mm.ResolveMeshDegenSettings()
+        params.region = region
+        params.maxDeviation = params.tinyEdgeLength = .025*q
+        params.criticalAspectRatio = 100.
+        params.maxAngleChange = -1.
+        trial = mm.Mesh(mesh)
+        mm.resolveMeshDegenerations(trial, params)
+        if not len(_local_hits(trial, window)):
+            yield 'contract', trial, verify_local_surface_bound(mesh, trial, q*.25, acceleration=acceleration)
+
+    # A near contact may have no short edge. Try moving only its vertices,
+    # checking every incident face for a flip, including outside the patch.
+    selected = mm.getIncidentVerts(mesh.topology, _region(mesh, hits, mm, 0))
+    affected = mm.getIncidentFaces(mesh.topology, selected)
+    if affected.count() <= 4096:
+        relax = mm.MeshRelaxParams()
+        relax.region, relax.iterations, relax.force = selected, 1, .1
+        relax.limitNearInitial = True
+        for fraction in (.00025, .004):
+            trial = mm.Mesh(mesh)
+            relax.maxInitialDist = fraction*q
+            mm.relax(trial, relax)
+            if _contact_faces_preserved(mesh, trial, affected, mm) and not len(_local_hits(trial, window)):
+                yield 'separate', trial, vertex_displacement_bound(mesh, trial, .01*q)
+                break
+
+    # Keep all original indices until after the proof. Packing between
+    # rounds would mark unchanged triangles as changed across the model.
+    trial = mm.Mesh(mesh)
+    rounds = audit['local_rounds'] = []
+    for _ in range(3):
+        params = mm.DecimateSettings()
+        params.region = _region(trial, hits, mm, 1)
+        if params.region.count() > 4096:
+            return
+        params.packMesh = False
+        params.maxError, params.tinyEdgeLength = .15*q, .25*q
+        params.optimizeVertexPos, params.maxAngleChange = True, -1.
+        params.angleWeightedDistToPlane, params.stabilizer = True, 1.e-6
+        mm.decimateMesh(trial, params)
+        remaining = _local_hits(trial, window)
+        rounds.append(dict(before=len(hits), after=len(remaining)))
+        if not len(remaining):
+            yield 'local_decimation', trial, verify_local_surface_bound(mesh, trial, .5*q, acceleration=acceleration)
+            return
+        if len(remaining) >= len(hits):
+            return
+        hits = remaining
+
+
+def validate(source, mesh, info, mm, settings, report, *, capture=None):
+    """Retry sparse defects, then require independent whole-output validation."""
     from .engine import diagnostics, same_closed_surface_topology, valid
-    from .reduction import verify_local_surface_bound
     from .transfer import indexable
+    from .contact_hull import _separate
+    from .deviation import source_deviation
+    from .surface_union import surface_fidelity
     audit = report.setdefault('output_intersections', {})
     mesh.pack()
     hits = check(mesh, audit.setdefault('initial', {}))
@@ -64,35 +147,41 @@ def validate(source, mesh, info, mm, settings, report):
         audit.update(accepted=True, pairs=0)
         return mesh, info
     audit.update(accepted=False, pairs=audit['initial']['pairs'])
-    if len(hits) > 256 or settings.strict_tolerance or settings.preserve_cavities:
-        return None, None
-    region = mn.faceBitSetFromBools(np.isin(np.arange(info['triangles']), hits))
-    mm.expand(mesh.topology, region, 1)
-    if region.count() > 4096:
+    if len(hits) > 4096 or settings.strict_tolerance or settings.preserve_cavities:
         return None, None
     q = settings.quality_mm
-    params = mm.ResolveMeshDegenSettings()
-    params.region = region
-    params.maxDeviation = params.tinyEdgeLength = .025*q
-    params.criticalAspectRatio = 100.
-    params.maxAngleChange = -1.
-    trial = mm.Mesh(mesh)
-    mm.resolveMeshDegenerations(trial, params)
-    after = diagnostics(trial, mm)
-    if (not valid(after) or not same_closed_surface_topology(info, after) or not indexable(trial, mm)
-            or not np.isclose(after['signed_volume_mm3'], info['signed_volume_mm3'], rtol=1e-5, atol=q**3)):
-        return None, None
-    proof = verify_local_surface_bound(mesh, trial, q*.25, acceleration=report['acceleration'])
-    audit['local_bound'] = proof
-    if not proof['verified']:
-        return None, None
-    trial.pack()
-    if len(check(trial, audit.setdefault('retry', {}))):
-        return None, None
-    from .deviation import source_deviation
-    measured = source_deviation(source, trial, mm, q, None, report['acceleration'])
-    audit['source_max_mm'] = measured['max_deviation_mm']
-    if measured['vertices_over_quality'] or not measured['max_deviation_mm'] <= q:
-        return None, None
-    audit.update(accepted=True, pairs=0, repaired=True)
-    return trial, after
+    for method, trial, proof in _proposals(mesh, hits, mm, q, audit, report['acceleration']):
+        audit.update(method=method, local_bound=proof)
+        if not proof['verified']:
+            continue
+        trial.pack()
+        if mm.findCloseVertices(trial, 0.).any():
+            contacts = audit['contacts'] = {}
+            try:
+                trial = _separate(trial, mm, settings, time.monotonic()+12., contacts)
+            except (ValueError, RuntimeError, TimeoutError) as exc:
+                contacts['reason'] = str(exc)
+                continue
+        after = diagnostics(trial, mm)
+        if (not valid(after) or not same_closed_surface_topology(info, after) or not indexable(trial, mm)
+                or mm.findCloseVertices(trial, 0.).any()
+                or not np.isclose(after['signed_volume_mm3'], info['signed_volume_mm3'], rtol=1e-5, atol=q**3)):
+            continue
+        if len(check(trial, audit.setdefault('retry', {}))):
+            continue
+        measured = {}
+        if source.topology.isClosed() and not report.get('voxel_passes'):
+            fidelity = surface_fidelity(source, trial, mm, q, report['acceleration'], capture=measured)
+            audit['fidelity'] = fidelity
+            if not fidelity['accepted']:
+                continue
+        else:
+            measured = source_deviation(source, trial, mm, q, None, report['acceleration'])
+        audit['source_max_mm'] = measured['max_deviation_mm']
+        if measured['vertices_over_quality'] or not measured['max_deviation_mm'] <= q:
+            continue
+        if capture is not None:
+            capture.update(measured)
+        audit.update(accepted=True, pairs=0, repaired=True)
+        return trial, after
+    return None, None

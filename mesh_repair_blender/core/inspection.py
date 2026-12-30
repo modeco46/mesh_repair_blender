@@ -33,7 +33,7 @@ def basic_info(mesh, mm):
             'closed': mesh.topology.isClosed(), 'dimensions_mm': [size.x, size.y, size.z]}
 
 
-def small_shell_faces(mesh, mm):
+def small_shell_faces(mesh, mm, *, max_diagonal=None):
     from meshlib import mrmeshnumpy as mn
     labels, count = mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))
     ids = component_ids(labels)
@@ -41,6 +41,21 @@ def small_shell_faces(mesh, mm):
     sizes = np.bincount(ids[valid], minlength=count)
     small = np.zeros(len(ids), bool)
     small[valid] = sizes[ids[valid]] < 50
+    if max_diagonal is not None and small.any():
+        # Count alone would treat a large box (12 triangles) as debris.
+        # Use a single component map even for thousands of small shells.
+        points = mn.getNumpyVerts(mesh)
+        faces = mn.getNumpyFaces(mesh.topology)
+        lo = np.full((count, 3), np.inf)
+        hi = np.full((count, 3), -np.inf)
+        rows = np.flatnonzero(small)
+        for start in range(0, len(rows), 65536):
+            part = rows[start:start+65536]
+            triangles = points[faces[part]]
+            np.minimum.at(lo, ids[part], triangles.min(axis=1))
+            np.maximum.at(hi, ids[part], triangles.max(axis=1))
+        eligible = np.linalg.norm(hi-lo, axis=1) <= max_diagonal
+        small[rows] = eligible[ids[rows]]
     return mn.faceBitSetFromBools(small)
 
 

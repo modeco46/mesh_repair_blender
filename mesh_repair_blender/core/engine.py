@@ -50,6 +50,9 @@ class Settings:
     plane_already_offered: bool = False  # keep the ordinary Repair button available after the prompt
     preserve_cavities: bool = False
     local_voxel_patch: bool = False
+    # Older standalone callers explicitly requested the face-count filter.
+    # Blender enables the physical size bound by default.
+    limit_shell_size: bool = False
 
     def validate(self):
         if self.request_plane and (self.strict_tolerance or self.request_voxel_fallback):
@@ -332,7 +335,9 @@ def clean_reconstruction_artifacts(mesh, info, mm, settings, report, emit):
     for region in regions:
         count, volume = region.count(), float(mesh.volume(region))
         cavity = volume <= negligible
-        if cavity or (settings.remove_small_shells and count < 50):
+        debris = (settings.remove_small_shells and count < 50 and
+                  (not settings.limit_shell_size or mesh.computeBoundingBox(region).diagonal() <= 2*settings.quality_mm))
+        if cavity or debris:
             drop |= region
             box = mesh.computeBoundingBox(region)
             removed.append({'triangles': count, 'volume_mm3': volume,
@@ -1940,9 +1945,12 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
         report = _run(source, settings, emit, progress, folder, report, array_output=array_output,
                       checkpoint=checkpoint, checked_advice=checked_advice, surface_only=surface_only)
         job_audit.finish(report, settings)
-        if (array_output is not None and not surface_only and report.get('verdict', {}).get('level') == 'OVER'
+        # audit.finish already accounts for fragments that collapsed during
+        # welding. Their presence cannot excuse an unrelated exterior loss.
+        verdict = report.get('verdict', {})
+        if (array_output is not None and not surface_only and not verdict.get('accepted')
                 and not settings.request_voxel_fallback and not report.get('voxel_passes')
-                and not settings.request_plane and not report.get('source_deviation', {}).get('welded_fragments')):
+                and not settings.request_plane):
             report['requires_confirmation'] = True
         if target:
             _publish_cli(report, target)
@@ -2017,8 +2025,8 @@ def _revert_adaptive_reduction(report, baseline, reason):
     for name in ('simplification', 'planar_finish', 'degenerate_cleanup'):
         if report.get(name, {}).get('accepted'):
             report[name].update(accepted=False, reason=reason, after=baseline['triangles'])
-    union = report.get('surface_union', {})
-    contacts = report.get('surface_union', report).get('stl_contacts', {})
+    union = report.get('surface_union', report)
+    contacts = union.get('stl_contacts', {})
     if contacts.get('accepted'):
         contacts.update(accepted=False, reason=reason)
     if 'retriangulated_collinear_faces' in union:
@@ -2079,7 +2087,7 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
         elif stage == 'stl_contacts':
             report.get('surface_union', report)['stl_contacts'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'collinear_seams':
-            report['surface_union']['retriangulated_collinear_faces'] = 0
+            report.get('surface_union', report)['retriangulated_collinear_faces'] = 0
         elif stage == 'exterior_recovery':
             report['exterior_recovery'].update(accepted=False, reason='export_validation_failed')
         elif stage == 'voxel_handle':
@@ -2096,7 +2104,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.2',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.3',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2383,8 +2391,13 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                 report['surface_attempt_error'] = str(exc)
                 repaired = None
         else:
-            repaired, after = mesh, info
-            report['algorithm'] = 'closed_components_preserved'
+            from .assembly import exterior_components
+            try:
+                repaired, after = exterior_components(mesh, info, mm, report.setdefault('nested_solids', {}))
+                report['algorithm'] = 'closed_components_preserved'
+            except (ValueError, RuntimeError) as exc:
+                report['surface_attempt_error'] = str(exc)
+                repaired = None
     if repaired is None and info['closed'] and info['topology_valid'] and not settings.request_voxel_fallback:
         # A first collision already proves a dense assembly needs union. Enumerating
         # all global collision pairs before inspecting its operands can be quadratic.
@@ -2531,7 +2544,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     if settings.remove_small_shells and after['components'] > 1:
         tracker.update(71, 'Удаление мелких оболочек')
         from .inspection import shell_summary, small_shell_faces
-        small = small_shell_faces(repaired, mm)
+        limit = 2*settings.quality_mm if settings.limit_shell_size else None
+        small = small_shell_faces(repaired, mm, max_diagonal=limit)
         if protected and small.any():
             small = protected.keep_enclosing_shells(repaired, small, mm)
         if small.count() and small.count() < repaired.topology.numValidFaces():
@@ -2637,10 +2651,12 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         if final is not contact_base and array_output is None:
             fallbacks.append((contact_base, contact_info, 'stl_contacts'))
         del contact_base
-    if report['algorithm'] == 'surface_solid_union':
+    if not report.get('voxel_passes'):
+        # A degenerate face with its middle vertex on the neighbour's
+        # long edge is also possible on otherwise valid single bodies.
         from .surface_union import retriangulate_collinear_seams
         before_seams, seam_info = final, report['after']
-        final, report['after'] = retriangulate_collinear_seams(final, seam_info, mm, report['surface_union'])
+        final, report['after'] = retriangulate_collinear_seams(final, seam_info, mm, report.get('surface_union', report))
         if final is not before_seams and array_output is None:
             fallbacks.append((before_seams, seam_info, 'collinear_seams'))
         del before_seams
@@ -2725,7 +2741,8 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
         del protected, cavity_baseline
     from .intersections import check, validate
     tracker.update(95, 'Контроль пересечений и наложений')
-    checked, checked_info = validate(reference, final, report['after'], mm, settings, report)
+    captured = {}
+    checked, checked_info = validate(reference, final, report['after'], mm, settings, report, capture=captured)
     if checked is None and exact_baseline is not None:
         baseline, base_info = exact_baseline
         audit = report['output_intersections']
@@ -2742,7 +2759,7 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
         raise RuntimeError(f'Точная проверка выявила пересечения или наложения. Пар граней {count}. '
                            'Безопасная локальная правка не прошла контроль.')
     if checked is not final:
-        final_measurement = None
+        final_measurement = captured or None
         final, report['after'] = checked, checked_info
     del exact_baseline, checked
     if (report['algorithm'] in ('surface_solid_union', 'solid_union', 'grouped_solid_union')
@@ -2758,6 +2775,20 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
             final, report['after'], final_measurement = refitted
         elif report.get('final_folds', {}).get('patches'):
             report['warnings'].append('Остались узкие складки. Их перестройка не прошла контроль формы или пересечений.')
+    contacts = report.get('surface_union', report).get('stl_contacts', {})
+    if (contacts.get('warning') in report['warnings'] and report['output_intersections'].get('repaired')
+            and array_output is not None):
+        from .surface_union import _stl_connectivity
+        sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(final)))
+        try:
+            with tempfile.TemporaryDirectory(prefix='retry-stl-', dir=folder) as temp:
+                stable, contacts['after_recovery'] = _stl_connectivity(
+                    final, Path(temp)/'contacts.stl', mm, report['after'], sizes)
+            if stable:
+                report['warnings'].remove(contacts['warning'])
+                contacts['resolved_after_recovery'] = True
+        except (OSError, RuntimeError, ValueError, MemoryError) as exc:
+            contacts['recheck_error'] = str(exc)
     t = time.monotonic()
     if array_output is None:
         tmp = folder/'result.stl'
@@ -2771,17 +2802,18 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
         tracker.update(96, stage)
         exported, final_info = final, report['after']
         check_output_size(final, report, emit)
-        report['serialization'] = write_indexed_mesh(exported, array_output)
+        report['serialization'] = write_indexed_mesh(exported, array_output, canonical=report['canonical'])
         artifacts = dict(zip(('vertices', 'faces'), map(str, array_output)))
         report['final_roundtrips'] = 0  # STL round-trips only.
     report['after'] = final_info
-    from .canonical import signature
-    try:
-        exported.pack()
-        digest, grid = signature(exported)
-        report.setdefault('canonical', {}).update(sha256_out=digest, output_grid=grid)
-    except MemoryError:
-        report.setdefault('canonical', {})['reason'] = 'hash_memory_budget'
+    if array_output is None:
+        from .canonical import signature
+        try:
+            exported.pack()
+            digest, grid = signature(exported)
+            report['canonical'].update(sha256_out=digest, output_grid=grid)
+        except MemoryError:
+            report['canonical']['reason'] = 'hash_memory_budget'
     fallbacks.clear()
     del final
     report['steps'].append({'name': stage, 'elapsed_seconds': time.monotonic()-t})

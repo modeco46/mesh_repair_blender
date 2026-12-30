@@ -452,7 +452,8 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
     except (OSError, ValueError, RuntimeError, MemoryError) as exc:
         item['reason'] = str(exc)
         if item.get('coincident_vertices'):
-            report['warnings'].append('В местах касания связность при экспорте в STL может измениться. '+str(exc))
+            item['warning'] = 'В местах касания связность при экспорте в STL может измениться. '+str(exc)
+            report['warnings'].append(item['warning'])
         return mesh, info
 
 
@@ -465,12 +466,22 @@ def _clean(mesh, mm, settings, tracker, audit, folder, deadline, *, seam_repair=
     positive = [region for region in regions if mesh.volume(region) > 0]
     discard_small = settings.remove_small_shells and any(region.count() >= 50 for region in positive)
     for region in positive:
-        if not discard_small or region.count() >= 50:
+        if (not discard_small or region.count() >= 50 or
+                (settings.limit_shell_size and mesh.computeBoundingBox(region).diagonal() > 2*settings.quality_mm)):
             keep |= region
     if not keep.count():
         raise ValueError('Нет сохраняемых замкнутых тел.')
     if keep.count() != mesh.topology.numValidFaces():
         mesh = mesh.cloneRegion(keep)
+    if discard_small and settings.limit_shell_size and any(r.count() < 50 for r in positive):
+        # Long, paper-thin Boolean fragments can be larger than the
+        # diameter limit. Only discard them when the larger surface
+        # already represents the sampled patch within half the tolerance.
+        from .surface_recovery import _supported_core
+        check = {}
+        mesh = _supported_core(mesh, mm, settings, check, audit['acceleration'])
+        if check.get('redundant_fragments'):
+            audit.setdefault('supported_fragments', []).append(check)
     geometry = {}
     info = diagnostics(mesh, mm, geometry=geometry)
     collisions = info['self_intersecting_faces']

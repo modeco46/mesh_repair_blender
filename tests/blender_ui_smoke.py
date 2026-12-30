@@ -76,7 +76,7 @@ def check_crossed_tube(addon, context, operator):
             print("CHECKED_REPAIR_OK", settings.quality_mm, report["after"]["triangles"])
 
 
-def check_review(addon, context, operator):
+def check_review(addon, context, operator, *, unknown=False):
     bpy.ops.mesh.primitive_cube_add(size=1.)
     original = context.active_object
     runtime = context.window_manager.mesh_repair_runtime
@@ -87,10 +87,12 @@ def check_review(addon, context, operator):
     report = json.loads(path.read_text(encoding="utf-8"))
     report.update(requires_confirmation=True, verdict=dict(level="OVER", max_mm=.055),
                   regions=[dict(point_mm=[0., 0., .5], distance_mm=.055)])
+    if unknown:
+        report.update(verdict=dict(level="UNKNOWN", max_mm=None), regions=[])
     path.write_text(json.dumps(report), encoding="utf-8")
     objects = len(bpy.data.objects)
     addon._finish_job(context, job)
-    assert runtime.stage == "Превышен допуск" and addon._pending_result()
+    assert runtime.stage == ("Допуск не проверен" if unknown else "Превышен допуск") and addon._pending_result()
     assert len(bpy.data.objects) == objects and not original.hide_get()
     events = []
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
@@ -98,6 +100,8 @@ def check_review(addon, context, operator):
     assert bpy.ops.mesh_repair.retry_import() == {"FINISHED"}
     assert runtime.result_object is not None and not original.hide_get()
     assert json.loads(bpy.data.texts[runtime.report_text].as_string())["confirmed_by_user"]
+    if unknown:
+        return
     from mesh_repair_blender import heatmap
     import numpy as np
     obj = runtime.result_object
@@ -294,6 +298,7 @@ def main():
     else:
         raise AssertionError("Edited geometry must not accept the old snapshot")
     check_review(addon, context, operator)
+    check_review(addon, context, operator, unknown=True)
     check_result_recovery(addon, context, operator)
     previous = addon._CACHED_JOB_DIR
     check_crossed_tube(addon, context, operator)

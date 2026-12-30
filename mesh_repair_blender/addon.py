@@ -120,7 +120,11 @@ class MeshRepairSettings(PropertyGroup):
         description="Сохранить замкнутые внутренние стенки с обратным направлением нормалей. "
                     "Стенки должны целиком находиться внутри замкнутого тела и не касаться других поверхностей",
     )
-    remove_small_shells: BoolProperty(name="Удалять оболочки < 50 граней", default=True)
+    remove_small_shells: BoolProperty(
+        name="Удалять мелкие оболочки", default=True,
+        description="При очистке отдельных тел удалять оболочки меньше 50 граней, "
+                    "если диагональ их габаритов не превышает двух допусков",
+    )
     disable_cuda: BoolProperty(name="Без CUDA", default=False)
     local_voxel_patch: BoolProperty(
         name="Воксели на стыках", default=False, update=_quality_changed,
@@ -189,6 +193,7 @@ def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
         "extend_relief_base": settings.extend_relief_base,
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
+        "limit_shell_size": True,
         "preserve_cavities": settings.preserve_cavities,
         "disable_cuda": settings.disable_cuda,
         "local_voxel_patch": settings.local_voxel_patch,
@@ -472,7 +477,8 @@ def _finish_job(context, job):
             if report.get("requires_confirmation"):
                 peak = report["verdict"]["max_mm"]
                 job.update(review_peak=peak, hide_sources=False)
-                runtime.progress, runtime.stage = 100, "Превышен допуск"
+                runtime.progress = 100
+                runtime.stage = "Допуск не проверен" if peak is None else "Превышен допуск"
                 runtime.message = "Сетка замкнута. Проверьте вариант перед использованием."
                 return
             _place_result(context, job, runtime)
@@ -783,7 +789,7 @@ class MESH_REPAIR_OT_retry_import(Operator):
         text = bpy.data.texts.get(runtime.report_text)
         if text:
             report = json.loads(text.as_string())
-            if job.get("review_peak"):
+            if "review_peak" in job:
                 report.update(requires_confirmation=False, confirmed_by_user=True)
             else:
                 report["previous_import_error"] = report.pop("error", "")
@@ -1085,9 +1091,11 @@ class MESHREPAIR_PT_panel(Panel):
             box.label(text=_LAST_REPAIR["result_name"], icon="MESH_DATA")
             if "review_peak" in _LAST_REPAIR:
                 _metric(box, "Задано, мм", f"{_LAST_REPAIR['quality_mm']:.5g}")
-                _metric(box, "Измерено, мм", f"{_LAST_REPAIR['review_peak']:.5g}")
-                if _LAST_REPAIR.get("regions"):
-                    peak = max(_LAST_REPAIR["regions"], key=lambda p: p["distance_mm"])
+                measured = _LAST_REPAIR["review_peak"]
+                _metric(box, "Измерено, мм", "Нет данных" if measured is None else f"{measured:.5g}")
+                regions = [p for p in _LAST_REPAIR.get("regions", ()) if "point_mm" in p and "distance_mm" in p]
+                if regions:
+                    peak = max(regions, key=lambda p: p["distance_mm"])
                     for axis, value in zip("XYZ", peak["point_mm"]):
                         _metric(box, axis + ", мм", f"{value:.6g}")
                 box.operator("mesh_repair.retry_import", text="Принять вариант", icon="ADD")

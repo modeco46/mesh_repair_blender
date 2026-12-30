@@ -52,7 +52,8 @@ def try_surface(source, info, hint, settings, folder, tracker, deadline, on_vali
             continue
         measured = result['source_deviation']
         distance = measured.get('max_deviation_mm')
-        if (not engine.valid(result['after']) or distance is None or not distance <= q
+        if (not engine.valid(result['after']) or not result.get('verdict', {}).get('accepted')
+                or result.get('requires_confirmation') or distance is None or not distance <= q
                 or measured['vertices_over_quality'] or result.get('voxel_passes')):
             return dict(hint, surface_trial={'status': 'rejected', 'quality_mm': q, 'reason': 'verification'})
         result.pop('tolerance_advice', None)
@@ -91,7 +92,8 @@ def reuse_result(source, settings, hint, folder, outputs):
         if not manifest.is_file() or [_digest(p) for p in (source, manifest, vertices, faces)] != trial['sha256']:
             return None
         result = json.loads(manifest.read_text(encoding='utf-8'))
-        if result['settings'] != asdict(settings):
+        if (result['settings'] != asdict(settings) or result.get('requires_confirmation')
+                or not result.get('verdict', {}).get('accepted')):
             return None
     except (OSError, ValueError, KeyError):
         return None

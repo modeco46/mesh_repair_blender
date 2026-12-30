@@ -145,3 +145,56 @@ def isolated(mesh, labels, blocks, mm, settings, folder, deadline, audit):
     audit['attempts'].append(dict(attempt, accepted=check['accepted'], fidelity=check))
     if check['accepted']:
         return combined, checked
+
+
+def exterior_components(mesh, info, mm, audit):
+    """Resolve nesting for a closed, collision-free assembly without pairwise Booleans.
+
+    Cavity walls have already been set aside. A bounding box is only a
+    rejection test. Remove an interior body only after testing its actual
+    positive parent and confirming separation from the parent surface.
+    """
+    from meshlib import mrmeshnumpy as mn
+    from .cavities import _separate, signed_volumes
+    from .engine import topology_info, valid
+    from .inspection import shell_summary
+    geometry = {}
+    shell_summary(mesh, mm, component_count=info['components'], geometry=geometry)
+    lo, hi = geometry['bounds']
+    labels = geometry['groups']
+    volume = signed_volumes(mesh, labels, (lo, hi))
+    if not np.all(volume > 0):
+        raise ValueError('Найдена оболочка с неположительным объёмом.')
+    axis = int(np.argmax(np.ptp(lo, axis=0)))
+    order = np.argsort(lo[:, axis])
+    starts = np.searchsorted(lo[order, axis], lo[:, axis], side='right')
+    stops = np.searchsorted(lo[order, axis], hi[:, axis], side='left')
+    dropped = np.zeros(len(lo), dtype=bool)
+    first = np.full(len(lo), len(labels), dtype=np.int64)
+    np.minimum.at(first, labels, np.arange(len(labels)))
+    # Process outermost boxes first. Many tiny islands need just one
+    # face-to-region map and one representative face per component.
+    for i in np.argsort(-(hi-lo).prod(axis=1)):
+        if dropped[i] or stops[i] <= starts[i]:
+            continue
+        ids = order[starts[i]:stops[i]]
+        ids = ids[(~dropped[ids]) & (lo[ids] > lo[i]).all(axis=1) & (hi[ids] < hi[i]).all(axis=1)]
+        if not len(ids):
+            continue
+        parent = mn.faceBitSetFromBools(labels == i)
+        children = mn.faceBitSetFromBools(np.isin(labels, ids))
+        target = mm.MeshPart(mesh, parent)
+        if not _separate(mm.MeshPart(mesh, children), target, mm):
+            raise ValueError('Касание внутренних стенок требует проверки объединения.')
+        for child in ids:
+            if mm.isNonIntersectingInside(mesh, mm.FaceId(int(first[child])), target):
+                dropped[child] = True
+    if not dropped.any():
+        return mesh, info
+    trial = mesh.cloneRegion(mn.faceBitSetFromBools(~dropped[labels]))
+    after = dict(topology_info(trial, mm), self_intersecting_faces=0)
+    if not valid(after) or after['components'] != len(lo)-int(dropped.sum()):
+        raise ValueError('Не удалось проверить вложенность оболочек.')
+    audit.update(components=int(dropped.sum()), triangles=int(dropped[labels].sum()),
+                 volume_mm3=float(volume[dropped].sum()))
+    return trial, after

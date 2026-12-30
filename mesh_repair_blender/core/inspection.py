@@ -109,6 +109,18 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
     info, shells = describe_mesh(mesh, mm, tracker.callback(30, 65, 'Диагностика исходника'), geometry=geometry)
     # Probe a working copy: Check does not replace the original mesh or file.
     oriented, orientation = prepare_orientation(mesh, mm, tracker.callback(65, 95, 'Проверка согласованности ориентации'))
+    if oriented.topology.isClosed():
+        from .folds import unfold
+        unfold(oriented, mm, settings.quality_mm, info.setdefault('folds', {}))
+    if not info['self_intersecting_faces'] and info['closed']:
+        from .intersections import check
+        hits = check(mesh, info.setdefault('exact', {}))
+        if len(hits):
+            from meshlib import mrmeshnumpy as mn
+            mask = np.zeros(info['triangles'], dtype=bool)
+            mask[hits] = True
+            geometry['collisions'] = mn.faceBitSetFromBools(mask)
+            info['self_intersecting_faces'] = len(hits)
     del oriented
     info.update(disoriented_edges=orientation['disoriented_edges'], non_finite_vertices=0,
                 skipped_faces=loader['skipped_faces'])

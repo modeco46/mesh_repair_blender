@@ -36,8 +36,10 @@ def mm_per_blender_unit(scene, mode: str) -> float:
 
 def _write_triangle_block(stream, vertices: np.ndarray, faces: np.ndarray, start: int, stop: int) -> None:
     triangle = np.asarray(vertices[faces[start:stop]], dtype=np.float32)
-    edge_a = triangle[:, 1] - triangle[:, 0]
-    edge_b = triangle[:, 2] - triangle[:, 0]
+    # Keep the original STL coordinates, compute normals from their exact
+    # binary32 values in double precision even for thin Boolean triangles.
+    edge_a = np.subtract(triangle[:, 1], triangle[:, 0], dtype=np.float64)
+    edge_b = np.subtract(triangle[:, 2], triangle[:, 0], dtype=np.float64)
     normal = np.cross(edge_a, edge_b)
     lengths = np.linalg.norm(normal, axis=1)
     good = lengths > 0

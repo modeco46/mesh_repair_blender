@@ -905,6 +905,9 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             routes = ('exterior_arrangement', 'repair_operands', 'restore_operands')
             item['schedule'] = 'joint_arrangement'
     failed = []
+    # A failed contact adjustment must leave the original route available
+    # with exactly the same deadline. Never retry an unchanged arrangement.
+    routes = list(routes)
     for route in routes:
         if route == 'restore_operands':
             restore = [i for i, op in enumerate(item['operands']) if op.get('early_conditioning')]
@@ -1008,7 +1011,17 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             else:
                 tracker.update(40, 'Построение точной наружной поверхности')
                 exterior = {}
-                candidate = _exact(mesh, 'exterior', mm, folder, deadline, exterior)
+                operands = mesh
+                if (references and 'crossings' in references and not settings.strict_tolerance
+                        and not settings.preserve_cavities and not supported_rims and not single):
+                    from .folds import join_contacts
+                    crossings = references.pop('crossings')
+                    operands = join_contacts(mesh, crossings, mm, settings.quality_mm,
+                                             attempt.setdefault('contact_planes', {}))
+                    if operands is not mesh:
+                        routes.append('exterior_arrangement')
+                candidate = _exact(operands, 'exterior', mm, folder, deadline, exterior)
+                del operands
                 if (exterior and not settings.strict_tolerance and overlap is None
                         and report.get('orientation', {}).get('method') != 'shared_sheets'):
                     from .contact_hull import recover

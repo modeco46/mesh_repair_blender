@@ -493,7 +493,7 @@ def check_hollow(addon):
         assert runtime.stage == 'Готово', runtime.message
         assert repair['settings']['preserve_cavities'] is preserve
         assert runtime.cavity_count == (1 if preserve else -1)
-        assert repair['blender_addon_version'] == '2.1.1' and repair['engine_revision'] == 'blender-2.1.1'
+        assert repair['blender_addon_version'] == '2.1.2' and repair['engine_revision'] == 'blender-2.1.2'
         info = repair['after']
         assert info['components'] == 1+int(preserve) and abs(info['signed_volume_mm3']-volume) < 1e-4
         assert info['self_intersecting_faces'] == info['boundary_loops'] == 0
@@ -563,7 +563,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "2.1.1" and report["engine_revision"] == "blender-2.1.1"
+    assert report["blender_addon_version"] == "2.1.2" and report["engine_revision"] == "blender-2.1.2"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

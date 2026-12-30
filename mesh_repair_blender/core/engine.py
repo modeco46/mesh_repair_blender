@@ -235,7 +235,7 @@ def union_small(mesh, mm, tracker, deadline=None):
     return result
 
 
-def shell_intersection_split(mesh, mm):
+def shell_intersection_split(mesh, mm, contacts=None):
     """Colliding triangle pairs inside one shell versus between different shells."""
     pairs = mm.findSelfCollidingTriangles(mm.MeshPart(mesh))
     if not len(pairs):
@@ -244,11 +244,15 @@ def shell_intersection_split(mesh, mm):
     labels = component_ids(mapping)
     first = np.fromiter((int(pair.aFace) for pair in pairs), dtype=np.int64, count=len(pairs))
     second = np.fromiter((int(pair.bFace) for pair in pairs), dtype=np.int64, count=len(pairs))
-    same = int((labels[first] == labels[second]).sum())
+    within = labels[first] == labels[second]
+    same = int(np.count_nonzero(within))
+    if (contacts is not None and same and 0 < len(pairs)-same <= 250_000
+            and mesh.topology.faceSize() == mesh.topology.numValidFaces()):
+        contacts['crossings'] = np.column_stack((first[~within], second[~within]))
     return same, len(pairs) - same
 
 
-def union_between_shells(mesh, info, mm, settings, tracker, report, emit):
+def union_between_shells(mesh, info, mm, settings, tracker, report, emit, contacts=None):
     """Closed shells that only cross each other (bail, prongs, stones) are merged exactly by a boolean union.
 
     Voxelising the whole model for this case is slow, inflates the triangle count and leaves internal cavities."""
@@ -258,7 +262,7 @@ def union_between_shells(mesh, info, mm, settings, tracker, report, emit):
         item['reason'] = 'too_many_intersections'
         return None, None
     started = time.monotonic()
-    inside, between = shell_intersection_split(mesh, mm)
+    inside, between = shell_intersection_split(mesh, mm, contacts)
     item.update(pairs_inside_shell=inside, pairs_between_shells=between, split_seconds=time.monotonic()-started)
     if inside or not between:
         item['reason'] = 'intersections_inside_shell' if inside else 'no_pairs'
@@ -2031,6 +2035,10 @@ def _export_stl(final, tmp, mm, tracker, report, emit, fallbacks):
         mm.saveMesh(final, tmp, save_settings)
         exported = mm.loadMesh(tmp)
         final_info = diagnostics(exported, mm, tracker.callback(97, 98, 'Контроль итогового STL'))
+        if valid(final_info):
+            from .intersections import check
+            exported.pack()
+            final_info['self_intersecting_faces'] = len(check(exported, final_info.setdefault('exact', {})))
         roundtrips.append(final_info)
         if valid(final_info):
             shells_changed = final_info['components'] != report['after']['components']
@@ -2088,7 +2096,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.1',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.2',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2200,6 +2208,14 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     before['disoriented_edges'] = orientation['disoriented_edges']
     before['skipped_faces'], before['non_finite_vertices'] = skipped.value, 0
     reuse_source = not dense_input and orientation.get('unchanged', False)
+    if (not settings.strict_tolerance and not protected and not shared_sheets
+            and not settings.request_voxel_fallback and mesh.topology.isClosed()):
+        from .folds import unfold
+        prepared = unfold(mesh, mm, settings.quality_mm, report.setdefault('folds', {}))
+        if prepared is not mesh:
+            reuse_source = False
+            mesh = prepared
+            emit(f"Устранены наложения на плоских участках. Перестроено граней {report['folds']['faces']}.")
     info = ({key: before[key] for key in ('vertices', 'triangles', 'closed', 'topology_valid',
                                         'boundary_loops', 'components', 'signed_volume_mm3')}
             if reuse_source else topology_info(mesh, mm))
@@ -2374,7 +2390,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         # all global collision pairs before inspecting its operands can be quadratic.
         if info['components'] > 1 and not dense_input and not shared_sheets:
             if info['components'] <= 32:
-                repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit)
+                repaired, after = union_between_shells(mesh, info, mm, settings, tracker, report, emit, union_references)
             else:
                 from .solid_union import many_shell_union
                 repaired, after = many_shell_union(mesh, info, mm, settings, tracker, report, emit)
@@ -2678,16 +2694,25 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         if array_output is None and final is not baseline:
             fallbacks.append((baseline, base_info, 'adaptive_reduction'))
         del baseline
+    # A reduced surface can pass the native test but overlap after rounding.
+    # Only restore a checked surface that still meets the output budget.
+    exact_baseline = None
+    if not protected and final is not repaired and after['triangles'] <= OUTPUT_FACE_BUDGET:
+        if guarded:
+            exact_baseline = guarded[:2]
+        elif report['algorithm'] in ('surface_repair', 'surface_solid_union', 'solid_union'):
+            exact_baseline = (repaired, after)
     cavity_baseline = repaired if protected else None
     del repaired, shape_reference, guarded
     if settings.collapse_coplanar and not skip_planar:
         del before_planar
     return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
-                    array_output, fallbacks, final_measurement, protected=protected, cavity_baseline=cavity_baseline)
+                    array_output, fallbacks, final_measurement, protected=protected, cavity_baseline=cavity_baseline,
+                    exact_baseline=exact_baseline)
 
 
 def _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
-             array_output, fallbacks, final_measurement, *, protected=None, cavity_baseline=None):
+             array_output, fallbacks, final_measurement, *, protected=None, cavity_baseline=None, exact_baseline=None):
     """Use the same validated Blender transfer and STL round trip for every route."""
     if protected:
         from .cavities import restore
@@ -2698,6 +2723,41 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
         reference = protected.source
         final_measurement = None
         del protected, cavity_baseline
+    from .intersections import check, validate
+    tracker.update(95, 'Контроль пересечений и наложений')
+    checked, checked_info = validate(reference, final, report['after'], mm, settings, report)
+    if checked is None and exact_baseline is not None:
+        baseline, base_info = exact_baseline
+        audit = report['output_intersections']
+        baseline.pack()
+        if not len(check(baseline, audit.setdefault('before_reduction', {}))):
+            checked, checked_info = baseline, base_info
+            audit.update(accepted=True, pairs=0, restored=True)
+            _revert_adaptive_reduction(report, checked_info, 'coplanar_intersections')
+            report.get('surface_union', {}).pop('after_reduction', None)
+            fallbacks.clear()
+    if checked is None:
+        report['after'] = dict(report['after'], self_intersecting_faces=report['output_intersections']['initial']['faces'])
+        count = report['output_intersections']['pairs']
+        raise RuntimeError(f'Точная проверка выявила пересечения или наложения. Пар граней {count}. '
+                           'Безопасная локальная правка не прошла контроль.')
+    if checked is not final:
+        final_measurement = None
+        final, report['after'] = checked, checked_info
+    del exact_baseline, checked
+    if (report['algorithm'] in ('surface_solid_union', 'solid_union', 'grouped_solid_union')
+            and not settings.preserve_cavities and not settings.strict_tolerance
+            and not report.get('relief_backing', {}).get('accepted')):
+        from .folds import finish
+        try:
+            refitted = finish(reference, final, mm, settings.quality_mm, report)
+        except (RuntimeError, ValueError, MemoryError) as exc:
+            report.setdefault('final_folds', {})['reason'] = str(exc)
+            refitted = None
+        if refitted is not None:
+            final, report['after'], final_measurement = refitted
+        elif report.get('final_folds', {}).get('patches'):
+            report['warnings'].append('Остались узкие складки. Их перестройка не прошла контроль формы или пересечений.')
     t = time.monotonic()
     if array_output is None:
         tmp = folder/'result.stl'

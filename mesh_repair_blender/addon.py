@@ -160,6 +160,7 @@ class MeshRepairRuntime(PropertyGroup):
     back_contours: IntProperty(default=0, options={"SKIP_SAVE"})
     cavity_count: IntProperty(default=-1, options={"SKIP_SAVE"})
     intersections: IntProperty(default=0, options={"SKIP_SAVE"})
+    folded_patches: IntProperty(default=0, options={"SKIP_SAVE"})
     warning_count: IntProperty(default=0, options={"SKIP_SAVE"})
     backend: StringProperty(default="", options={"SKIP_SAVE"})
 
@@ -314,6 +315,7 @@ def _update_summary(runtime, report, operation):
         elif report.get("relief_backing", {}).get("accepted"):
             runtime.back_contours = report.get("hole_filling", {}).get("filled", 0)
     runtime.intersections = int(after.get("self_intersecting_faces", 0) or 0)
+    runtime.folded_patches = int(after.get("folds", {}).get("patches", 0))
     runtime.warning_count = len(report.get("warnings", []))
     acceleration = report.get("acceleration", {})
     devices = [str(report.get("compute_device", "")), *acceleration.get("projection_backends", [])]
@@ -1066,6 +1068,8 @@ class MESHREPAIR_PT_panel(Panel):
             if runtime.back_contours:
                 _metric(box, "Тыл закрыт · контуров", runtime.back_contours)
             _metric(box, "Пересечения", f"{runtime.intersections:,}")
+            if runtime.folded_patches:
+                _metric(box, "Складки", runtime.folded_patches)
             _metric(box, "Вычисления", runtime.backend)
             if runtime.warning_count:
                 _metric(box, "Предупреждения", runtime.warning_count)

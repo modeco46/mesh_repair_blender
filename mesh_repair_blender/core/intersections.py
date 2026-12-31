@@ -133,6 +133,18 @@ def _proposals(mesh, hits, mm, q, audit, acceleration):
         hits = remaining
 
 
+def _repairs(mesh, hits, mm, q, audit, acceleration):
+    yield from _proposals(mesh, hits, mm, q, audit, acceleration)
+    from .support_plane import recover
+    try:
+        result = recover(mesh, hits, mm, q, acceleration)
+    except (ImportError, RuntimeError, ValueError, MemoryError) as exc:
+        audit['support_plane_error'] = str(exc)
+        return
+    if result is not None:
+        yield 'support_plane', *result
+
+
 def validate(source, mesh, info, mm, settings, report, *, capture=None):
     """Retry sparse defects, then require independent whole-output validation."""
     from .engine import diagnostics, same_closed_surface_topology, valid
@@ -150,12 +162,15 @@ def validate(source, mesh, info, mm, settings, report, *, capture=None):
     if len(hits) > 4096 or settings.strict_tolerance or settings.preserve_cavities:
         return None, None
     q = settings.quality_mm
-    for method, trial, proof in _proposals(mesh, hits, mm, q, audit, report['acceleration']):
+    for method, trial, proof in _repairs(mesh, hits, mm, q, audit, report['acceleration']):
         audit.update(method=method, local_bound=proof)
         if not proof['verified']:
             continue
         trial.pack()
         if mm.findCloseVertices(trial, 0.).any():
+            if method == 'support_plane':
+                # Another move would invalidate the directed-rim bound.
+                continue
             contacts = audit['contacts'] = {}
             try:
                 trial = _separate(trial, mm, settings, time.monotonic()+12., contacts)
@@ -163,7 +178,13 @@ def validate(source, mesh, info, mm, settings, report, *, capture=None):
                 contacts['reason'] = str(exc)
                 continue
         after = diagnostics(trial, mm)
-        if (not valid(after) or not same_closed_surface_topology(info, after) or not indexable(trial, mm)
+        topology_ok = same_closed_surface_topology(info, after)
+        if method == 'support_plane' and proof['folded_handles'] == 1:
+            # Only the single handle cut by the intersections within the
+            # thin layer may disappear. All physical rim loops survived.
+            delta = 2*(after['vertices']-info['vertices']) - (after['triangles']-info['triangles'])
+            topology_ok = after['components'] == info['components'] and delta == 4
+        if (not valid(after) or not topology_ok or not indexable(trial, mm)
                 or mm.findCloseVertices(trial, 0.).any()
                 or not np.isclose(after['signed_volume_mm3'], info['signed_volume_mm3'], rtol=1e-5, atol=q**3)):
             continue
@@ -182,6 +203,9 @@ def validate(source, mesh, info, mm, settings, report, *, capture=None):
             continue
         if capture is not None:
             capture.update(measured)
+        if method == 'support_plane' and proof['folded_handles']:
+            report.setdefault('warnings', []).append(
+                'На плоской грани убрана самопересекающаяся складка с петлёй. Контуры отверстий сохранены.')
         audit.update(accepted=True, pairs=0, repaired=True)
         return trial, after
     return None, None

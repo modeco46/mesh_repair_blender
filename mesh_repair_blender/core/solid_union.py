@@ -11,7 +11,6 @@ def many_shell_union(mesh, info, mm, settings, tracker, report, emit):
     started = time.monotonic()
     item = report['assembly_union'] = {'accepted': False, 'components': info['components']}
     budget = min(30.0, settings.union_max_seconds)
-    deadline = started + budget
     # getAllComponents returns a face bitset per operand. Bound both its
     # allocation and the amount of speculative work before a voxel fallback.
     if (info['triangles'] > 1_000_000 or info['components'] > 128 or not budget):
@@ -21,9 +20,6 @@ def many_shell_union(mesh, info, mm, settings, tracker, report, emit):
     parts, volumes = [], []
     try:
         for region in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)):
-            if time.monotonic() >= deadline:
-                item['reason'] = 'assembly_time_budget'
-                return None, None
             part = mesh.cloneRegion(region)
             volume = part.volume()
             if (not math.isfinite(volume) or volume == 0 or not part.topology.isClosed()
@@ -40,7 +36,7 @@ def many_shell_union(mesh, info, mm, settings, tracker, report, emit):
         # Boolean failure by concatenating crossing shells or jittering them.
         params.mergeOnFail = params.forceCut = params.useRandomShifts = False
         cb = tracker.callback(32, 41, 'Объединение замкнутых оболочек')
-        params.progressCb = lambda progress: cb(progress) and time.monotonic() < deadline
+        params.progressCb = cb
         candidate = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(parts), params)
         after = item['candidate'] = diagnostics(candidate, mm)
         if not valid(after):

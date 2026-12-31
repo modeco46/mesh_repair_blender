@@ -19,7 +19,7 @@ def run_solver(cmd, root, deadline):
                     from .windows_job import own_solver
                     job = own_solver(process)
                 try:
-                    code = process.wait(timeout=max(.01, deadline-time.monotonic()))
+                    code = process.wait(timeout=None if math.isinf(deadline) else max(.01, deadline-time.monotonic()))
                 finally:
                     if os.name == 'nt':
                         job.Close()
@@ -245,12 +245,9 @@ def _separate_rounded_contacts(mesh, candidate, remaining, affected, mm):
     for vertex in remaining:
         groups.setdefault(tuple(candidate.points[vertex]), []).append(vertex)
     trial = mm.Mesh(candidate)
-    deadline = time.monotonic()+3.
     for axis in range(3):
         for toward in (np.float32(-np.inf), np.float32(np.inf)):
             for reverse in (False, True):
-                if time.monotonic() >= deadline:
-                    raise ValueError('Исчерпан бюджет проверки точек касания STL.')
                 for position, vertices in groups.items():
                     point = np.asarray(position, dtype=np.float32)
                     order = reversed(vertices) if reverse else vertices
@@ -426,7 +423,7 @@ def stabilize_stl_contacts(source, mesh, info, mm, settings, tracker, report, fo
             candidate = None
             if count <= 64 and info['triangles'] >= 10000:
                 try:
-                    candidate = _separate_local_fans(mesh, contacts, mm, settings.quality_mm, time.monotonic()+3.)
+                    candidate = _separate_local_fans(mesh, contacts, mm, settings.quality_mm, math.inf)
                 except (RuntimeError, MemoryError, ValueError) as exc:
                     item['local_screen_error'] = str(exc)
                 item['local_fans'] = candidate is not None
@@ -539,7 +536,8 @@ def _clean_boolean(raw, reference, operands, mm, settings, tracker, report, step
         check = step['seams'] = {'accepted': False, 'initial_intersecting_faces': hits.count()}
         try:
             return recover_union(reference, operands, candidate, mm, settings, tracker, report, deadline, check,
-                                 initial_collisions=hits)
+                                 initial_collisions=hits, whole=('index' in step or
+                                     report['surface_union'].get('components') == 1))
         except (ValueError, RuntimeError, MemoryError) as exc:
             check['reason'] = str(exc)
             return None
@@ -771,7 +769,7 @@ def _join_sheets(mesh, source, regions, volumes, mm, settings, tracker, report, 
                     moved[i].transform(mm.AffineXf3f.translation(direction*(fraction*q/1.25)))
                 params = mm.UniteManyMeshesParams()
                 params.mergeOnFail = params.forceCut = params.useRandomShifts = False
-                params.progressCb = lambda _: time.monotonic() < deadline
+
                 raw = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(moved), params)
                 check_deadline(deadline)
                 # Collapse zero-length edges and tiny slivers before local
@@ -812,6 +810,10 @@ def _review_candidate(references, source, candidate, info, attempt, check, mm, q
         surface = attempt.setdefault('review_surface', {})
         check_surface(source, candidate, mm, q, acceleration, surface, deadline)
         if not check_occupancy(source, candidate, mm, q, attempt.setdefault('occupancy', {}), deadline):
+            from .work import active
+            if active() and attempt.get('index') is not None:
+                active().offer(candidate, info, 'union', surface, mm, why='occupancy_changed',
+                               occupancy=dict(attempt['occupancy'], accepted=False))
             return
         sizes = sorted(r.count() for r in mm.MeshComponents.getAllComponents(mm.MeshPart(candidate)))
         with tempfile.TemporaryDirectory(prefix='review-', dir=folder) as tmp:
@@ -830,13 +832,11 @@ def _review_candidate(references, source, candidate, info, attempt, check, mm, q
 def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, source=None, references=None, *, supported_rims=False, _group=False):
     from .engine import DENSE_MESH_FACES, Progress, clean_json, valid
     started = time.monotonic()
-    # Allow a large arrangement to finish verifying an already constructed
-    # solid. A second full arrangement still shares the same job deadline.
-    single_budget = 120. if info['triangles'] >= 250000 else 60.
-    seconds = min(settings.union_max_seconds, single_budget) if info['components'] == 1 else settings.union_max_seconds
-    deadline = started + seconds
+    # Geometry is limited by operand and patch counts. User cancellation
+    # is handled by stopping the worker, never by consuming a partial union.
+    deadline = math.inf
     item = report['surface_union'] = {'accepted': False, 'components': info['components'], 'attempts': [],
-                                      'operands': [], 'time_budget_seconds': seconds, 'acceleration': report['acceleration']}
+                                      'operands': [], 'budget_unit': 'operands', 'acceleration': report['acceleration']}
     ordered = None
     n = info['components']
     if (n > 1 and not _group and not supported_rims and settings.union_max_seconds > 0
@@ -1006,7 +1006,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
                     tracker.update(40, 'Булево объединение исправленных тел')
                     params = mm.UniteManyMeshesParams()
                     params.mergeOnFail = params.forceCut = params.useRandomShifts = False
-                    params.progressCb = lambda _: time.monotonic() < deadline
+
                     if len(parts) >= 3:
                         joined = mm.Mesh()
                         for part in parts:
@@ -1094,8 +1094,7 @@ def repair_assembly(mesh, info, mm, settings, tracker, report, emit, folder, sou
             # reuse the closed candidate instead of redoing a whole assembly.
             if (not check['accepted'] and valid(after) and not settings.strict_tolerance
                     and not compare_source and not verified_overlap and 'contact_hull' not in attempt
-                    and max(check['result_to_operands_mm'], check['exterior_to_result_mm']) <= 2*settings.quality_mm
-                    and check['exterior_over_tolerance'] <= 64
+                    and check['exterior_over_tolerance'] <= report.get('work_budget', {}).get('witnesses', 96)
                     and not (route == 'repair_operands' and any(op.get('early_conditioning') for op in item['operands']))):
                 from .surface_recovery import recover_union
                 seam = attempt['seams'] = {'before': check}

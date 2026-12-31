@@ -55,6 +55,11 @@ def hide():
     global _VIEW
     if _VIEW is None:
         return
+    if previewing():
+        import bpy
+        bpy.types.SpaceView3D.draw_handler_remove(_VIEW["handler"], 'WINDOW')
+        _VIEW = None
+        return
     for space, settings in _VIEW["spaces"]:
         try:
             for key, value in settings.items():
@@ -90,3 +95,53 @@ def show(context, obj):
                 area.tag_redraw()
     obj.data.color_attributes.active_color = obj.data.color_attributes.get(COLOR)
     _VIEW = state
+
+
+def previewing():
+    return _VIEW is not None and 'handler' in _VIEW
+
+
+def preview(context, job, values):
+    """Draw a review candidate without linking it into the scene or touching source data."""
+    global _VIEW
+    import bpy
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    hide()
+    if bpy.app.background:
+        raise ValueError("Для просмотра карты нужен 3D-вид.")
+    vertices = np.load(job['vertices'], allow_pickle=False)/job['mm_per_unit']
+    faces = np.load(job['faces'], allow_pickle=False)
+    if len(values) != len(vertices) or not np.isfinite(values).all():
+        raise ValueError("Не удалось сопоставить отклонения и вершины.")
+    rgba = colors(values, job['quality_mm'])
+    shader = gpu.shader.from_builtin('SMOOTH_COLOR')
+    batch = batch_for_shader(shader, 'TRIS', {'pos': vertices, 'color': rgba}, indices=faces)
+    points = [r['point_mm'] for r in job.get('regions', ()) if r.get('distance_mm', 0) > job['quality_mm']]
+    markers = None
+    if points:
+        xyz = np.asarray(points, np.float32)/job['mm_per_unit']
+        markers = batch_for_shader(shader, 'POINTS', {'pos': xyz, 'color': [(1., 0., .65, 1.)]*len(xyz)})
+    scene_uid = context.scene.session_uid
+
+    def draw():
+        if bpy.context.scene.session_uid != scene_uid:
+            return
+        old_depth, old_mask = gpu.state.depth_test_get(), gpu.state.depth_mask_get()
+        try:
+            gpu.state.depth_test_set('LESS_EQUAL')
+            gpu.state.depth_mask_set(True)
+            shader.bind()
+            batch.draw(shader)
+            if markers:
+                gpu.state.depth_test_set('NONE')
+                gpu.state.point_size_set(6.)
+                markers.draw(shader)
+        finally:
+            if markers:
+                gpu.state.point_size_set(1.)
+            gpu.state.depth_mask_set(old_mask)
+            gpu.state.depth_test_set(old_depth)
+
+    handler = bpy.types.SpaceView3D.draw_handler_add(draw, (), 'WINDOW', 'POST_VIEW')
+    _VIEW = dict(handler=handler, object=None)

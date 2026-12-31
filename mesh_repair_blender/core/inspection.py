@@ -196,12 +196,12 @@ def inspect_mesh(source, emit=lambda message: None, progress=lambda event: None,
         except Exception as exc:
             report['tolerance_advice']['surface_trial'] = {'status': 'unavailable', 'reason': str(exc)}
     hint = report['tolerance_advice']
-    if (info.get('self_intersecting_faces') and hint.get('curve') and not settings.strict_tolerance
+    if (hint.get('curve') and not settings.strict_tolerance
             and hint.get('surface_trial', {}).get('status') != 'verified'):
         from .probe import survey, apply
         try:
-            stop = min(time.monotonic()+2., began+advice.BUDGET_SECONDS-.30)
-            data = survey(mesh, mm, geometry.get('collisions'), stop)
+            stop = began+advice.BUDGET_SECONDS-.30
+            data = survey(mesh, mm, geometry.get('collisions'), stop, q=settings.quality_mm)
             report['tolerance_advice'] = apply(dict(hint), data, settings)
         except (RuntimeError, ValueError, MemoryError, TimeoutError, IndexError, TypeError) as exc:
             hint['repair_probe'] = dict(reason=str(exc), complete=False)

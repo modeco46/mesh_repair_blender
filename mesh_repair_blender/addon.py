@@ -16,14 +16,14 @@ import uuid
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import EnumProperty, BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ExportHelper
 
 from .bridge import create_mesh_object, write_result_stl, write_selected_stl
 from . import heatmap
 from .core import checked_repair
-from .core.tolerance_curve import current_metrics, priced_advice, RATIO_TARGET
+from .core.tolerance_curve import priced_advice
 
 
 with Path(__file__).with_name("blender_manifest.toml").open("rb") as manifest:
@@ -33,7 +33,7 @@ _ACTIVE = None
 _CACHED_JOB_DIR = None
 _LAST_REPAIR = None
 
-_ADVICE = None
+_SCENES = {}
 
 
 def _selection_key(context):
@@ -43,37 +43,40 @@ def _selection_key(context):
                      for o in context.selected_objects if o.type == "MESH")
     return (scene.session_uid, scene.frame_current_final, scene.unit_settings.scale_length, tuple(objects),
             settings.simplify_curved, settings.collapse_coplanar, settings.coplanar_angle_deg,
-            settings.strict_tolerance, settings.remove_small_shells, settings.weld_close_vertices,
-            settings.restore_sharp_edges, settings.production_resolution_mm, settings.disable_cuda,
-            settings.extend_relief_base, settings.preserve_cavities, settings.local_voxel_patch, settings.offer_voxels)
+            settings.remove_small_shells, settings.weld_close_vertices,
+            settings.restore_sharp_edges, settings.production_resolution_mm, settings.quality_mm,
+            settings.extend_relief_base, settings.preserve_cavities, settings.voxel_mode,
+            settings.purpose, settings.simplify_factor)
+
+
+def _checked(context):
+    current = _SCENES.get(context.scene.session_uid)
+    if current and context.mode == "OBJECT" and current["key"] == _selection_key(context):
+        return current
+    return {}
 
 
 def _current_advice(context):
-    if _ADVICE is not None and context.mode == "OBJECT" and _ADVICE["key"] == _selection_key(context):
-        return _ADVICE.get("report")
-    return None
+    return _checked(context).get("report")
 
 
 def _plane_offer(context):
-    if _ADVICE is not None and context.mode == "OBJECT" and _ADVICE["key"] == _selection_key(context):
-        return _ADVICE.get("plane")
-    return None
+    return _checked(context).get("plane")
 
 
 @persistent
 def _geometry_updated(scene, depsgraph):
-    global _ADVICE
-    if _ADVICE is None:
+    if not _SCENES:
         return
-    watched = _ADVICE["watched"]
-    if any(u.is_updated_geometry and u.id.original.session_uid in watched for u in depsgraph.updates):
-        _ADVICE = None
+    changed = {u.id.original.session_uid for u in depsgraph.updates if u.is_updated_geometry}
+    for uid, entry in tuple(_SCENES.items()):
+        if not changed.isdisjoint(entry["watched"]):
+            _SCENES.pop(uid, None)
 
 
 @persistent
 def _forget_advice(*unused):
-    global _ADVICE
-    _ADVICE = None
+    _SCENES.clear()
 
 
 def _quality_changed(settings, context):
@@ -81,12 +84,31 @@ def _quality_changed(settings, context):
         runtime = _runtime(context)
         if runtime.voxel_retry_available or runtime.retry_available:
             runtime.voxel_retry_available = runtime.voxelize_capped_relief = runtime.retry_available = False
-            runtime.stage = "Допуск изменён"
             runtime.message = ""
             _redraw(context)
 
 
+def _set_purpose(settings, context):
+    settings.simplify_curved = True
+    settings.simplify_factor = {"print": 1., "detail": .5, "relief": .75}[settings.purpose]
+    settings.voxel_mode = "off" if settings.purpose == "detail" else "manual"
+    _quality_changed(settings, context)
+
+
 class MeshRepairSettings(PropertyGroup):
+    purpose: EnumProperty(name="Назначение", default="print", update=_set_purpose, items=(
+        ("print", "Печать", "Учитывать детализацию и разрешение печати"),
+        ("detail", "Деталь", "Бережное упрощение, тонкие стенки, без вокселей"),
+        ("relief", "Рельеф / скан", "Учитывать детализацию рельефа и открытые контуры"),
+    ))
+    use_suggestion: BoolProperty(name="Допуск проверки", default=True,
+        description="Применять рекомендацию только к проверенному выделению")
+    simplify_factor: FloatProperty(name="Степень", default=1., min=.25, max=1., precision=2,
+        description="Доля допуска для упрощения. Чем меньше, тем больше деталей сохраняется")
+    voxel_mode: EnumProperty(name="Если поверхность не восстановлена", default="manual", update=_quality_changed,
+        items=(("manual", "Спросить", "Оценить время и запросить подтверждение"),
+               ("auto", "Воксели", "Разрешить воксельный ремонт в пределах бюджета после поверхностного"),
+               ("off", "Никогда", "Использовать только поверхностные операции")))
     quality_mm: FloatProperty(
         name="Допуск, мм", description="Шаг ремонта. При обычном упрощении единичные участки могут превысить допуск до 12%", default=0.02,
         min=0.0002, max=0.5, precision=4, update=_quality_changed,
@@ -101,10 +123,6 @@ class MeshRepairSettings(PropertyGroup):
         default=1.0, min=0.0, max=45.0,
     )
     simplify_curved: BoolProperty(name="Упрощать всю поверхность", default=True)
-    strict_tolerance: BoolProperty(
-        name="Строго доказывать допуск", default=False,
-        description="Проверять верхнюю границу отклонения упрощённой поверхности в пределах выбранного допуска",
-    )
     weld_close_vertices: BoolProperty(
         name="Склеивать близкие вершины", default=True,
         description="Порог склейки равен 0,1 от выбранного допуска",
@@ -124,17 +142,6 @@ class MeshRepairSettings(PropertyGroup):
         name="Удалять мелкие оболочки", default=True,
         description="При очистке отдельных тел удалять оболочки меньше 50 граней, "
                     "если диагональ их габаритов не превышает двух допусков",
-    )
-    disable_cuda: BoolProperty(name="Без CUDA", default=False)
-    local_voxel_patch: BoolProperty(
-        name="Воксели на стыках", default=False, update=_quality_changed,
-        description="При превышении допуска на стыке попробовать локальную сетку с шагом в половину допуска. "
-                    "Обрабатываются только проблемные точки, до 5% времени объединения",
-    )
-    offer_voxels: BoolProperty(
-        name="Предлагать воксельный ремонт", default=False, update=_quality_changed,
-        description="Если поверхность исправить не удалось, оценить воксельный расчёт. "
-                    "Для запуска потребуется отдельное нажатие",
     )
     hide_sources: BoolProperty(name="Скрыть исходники после ремонта", default=True)
     temp_directory: StringProperty(
@@ -157,6 +164,7 @@ class MeshRepairRuntime(PropertyGroup):
     voxel_retry_available: BoolProperty(default=False, options={"SKIP_SAVE"})
     voxelize_capped_relief: BoolProperty(default=False, options={"SKIP_SAVE"})
     has_result: BoolProperty(default=False, options={"SKIP_SAVE"})
+    components_before: IntProperty(default=0, options={"SKIP_SAVE"})
     triangles_before: IntProperty(default=0, options={"SKIP_SAVE"})
     triangles_after: IntProperty(default=0, options={"SKIP_SAVE"})
     components: IntProperty(default=0, options={"SKIP_SAVE"})
@@ -185,20 +193,20 @@ def _settings_dict(settings, force_no_sharp=False, request_voxels=False):
     return {
         "quality_mm": settings.quality_mm,
         "production_resolution_mm": settings.production_resolution_mm,
-        "collapse_coplanar": settings.collapse_coplanar,
+        "collapse_coplanar": settings.simplify_curved and settings.collapse_coplanar,
         "coplanar_angle_deg": settings.coplanar_angle_deg,
         "simplify_curved": settings.simplify_curved,
-        "strict_tolerance": settings.strict_tolerance,
+        "purpose": settings.purpose,
+        "simplify_factor": settings.simplify_factor,
         "weld_close_vertices": settings.weld_close_vertices,
         "extend_relief_base": settings.extend_relief_base,
         "restore_sharp_edges": settings.restore_sharp_edges and not force_no_sharp,
         "remove_small_shells": settings.remove_small_shells,
         "limit_shell_size": True,
         "preserve_cavities": settings.preserve_cavities,
-        "disable_cuda": settings.disable_cuda,
-        "local_voxel_patch": settings.local_voxel_patch,
-        "request_voxel_fallback": request_voxels and settings.offer_voxels,
-        "voxel_policy": "manual" if settings.offer_voxels else "off",
+        "local_voxel_patch": settings.voxel_mode == "auto" or (request_voxels and settings.voxel_mode == "manual"),
+        "request_voxel_fallback": request_voxels and settings.voxel_mode != "off",
+        "voxel_policy": settings.voxel_mode,
         "temp_directory": "",
     }
 
@@ -307,6 +315,7 @@ def _update_summary(runtime, report, operation):
         after = report.get("after", report.get("reconstruction_validation", {}))
         if not after and report.get("status") == "voxel_fallback_available":
             before = after = report.get("after_hole_filling", before)
+    runtime.components_before = int(before.get("components", 0) or 0)
     runtime.triangles_before = int(before.get("triangles", 0) or 0)
     runtime.triangles_after = int(after.get("triangles", 0) or 0)
     runtime.components = int(after.get("components", 0) or 0)
@@ -328,23 +337,27 @@ def _update_summary(runtime, report, operation):
     runtime.has_result = bool(before or after)
 
 
-def _apply_checked_quality(context, job, report):
+def _remember_suggestion(context, job, report, state):
+    # The recommendation belongs to this selection, not to every future mesh.
+    # Store its exact float32 value so a checked result can be used verbatim.
+    import numpy as np
     hint = _current_advice(context)
-    settings = context.scene.mesh_repair_settings
     q = _advised_quality(context, hint)
-    if q is None or settings.strict_tolerance or settings.quality_mm != job["quality_mm"]:
+    if q is None or not .00019999 <= q <= .5 or state is not _checked(context):
         return
-    settings.quality_mm = q
-    hint = priced_advice(hint, settings.quality_mm)
-    hint["applied_on_check"] = True
-    _ADVICE["report"] = report["tolerance_advice"] = hint
+    value = float(np.float32(q))
+    hint = priced_advice(hint, value)
+    hint["use_on_repair"] = value
+    state["report"] = report["tolerance_advice"] = hint
     if hint.get("surface_trial", {}).get("status") == "verified":
-        _ADVICE["prepared"] = checked_repair.read_result(job["core_dir"])
+        state["prepared"] = checked_repair.read_result(job["core_dir"])
 
 
 @persistent
 def _forget_result(*unused):
     global _CACHED_JOB_DIR, _LAST_REPAIR
+    if heatmap.previewing():
+        heatmap.hide()
     _LAST_REPAIR = None
     if _CACHED_JOB_DIR is not None:
         shutil.rmtree(_CACHED_JOB_DIR, ignore_errors=True)
@@ -363,6 +376,8 @@ def _cache_result(job, report):
             and job["vertices"].is_file() and job["faces"].is_file()):
         raise ValueError("Нет проверенной сетки для импорта.")
     _forget_result()
+    job.update(verdict=report.get("verdict", {}), input_over=report.get("source_deviation", {}).get("vertices_over_quality"),
+               fragments=report.get("deleted", {}).get("welded_fragments"), requires_confirmation=bool(report.get("requires_confirmation")))
     job.update(pending=True, repair_status=report["status"], report_name="", regions=report.get("regions", []))
     _CACHED_JOB_DIR = job["directory"]
     _LAST_REPAIR = job
@@ -374,6 +389,13 @@ def _place_result(context, job, runtime):
     heatmap.hide()
     repaired = create_mesh_object(context, job["vertices"], job["faces"],
                                   job["result_name"], job["mm_per_unit"])
+    if job.get('attributes'):
+        from .attributes import apply
+        try:
+            apply(repaired.data, job['attributes'], job['directory'])
+        except Exception as exc:
+            runtime.warning_count += 1
+            job['attribute_error'] = str(exc)
     job.update(result_object=repaired, pending=False)
     runtime.result_object = repaired
     repaired["mesh_repair_report"] = job["report_name"]
@@ -388,6 +410,8 @@ def _place_result(context, job, runtime):
                 except RuntimeError:
                     pass  # The result is already visible and usable.
     runtime.message = f"Создан объект {repaired.name}."
+    if job.get('attribute_error'):
+        runtime.message += ' Не удалось перенести атрибуты. '+job['attribute_error']
     runtime.progress, runtime.stage = 100, "Готово"
 
 
@@ -427,6 +451,10 @@ def _finish_job(context, job):
                 raise RuntimeError(result.get("message", "Не удалось построить карту."))
             import numpy as np
 
+            if job.get("preview"):
+                heatmap.preview(context, _LAST_REPAIR, np.load(job["distances"], allow_pickle=False))
+                runtime.progress, runtime.stage = 100, "Карта отклонений"
+                return
             target = job["result_object"]
             _validate_map_geometry(job)
             heatmap.attach(target, np.load(job["distances"], allow_pickle=False), job["quality_mm"],
@@ -438,12 +466,15 @@ def _finish_job(context, job):
             report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
             report["blender_source_objects"] = job["source_names"]
             report["blender_mm_per_unit"] = job["mm_per_unit"]
-            if _ADVICE is not None and _ADVICE["job_id"] == job["id"]:
-                _ADVICE["report"] = report.get("tolerance_advice")
-                _ADVICE["plane"] = report.get("plane_offer")
+            state = _SCENES.get(job["scene_uid"])
+            if state and state["job_id"] == job["id"]:
+                state["report"] = report.get("tolerance_advice")
+                state["plane"] = report.get("plane_offer")
                 if status == "ok" and job["operation"] == "check":
-                    _apply_checked_quality(context, job, report)
+                    _remember_suggestion(context, job, report, state)
             if status == "ok" and job["operation"] == "repair":
+                if (job.get("attributes") or {}).get("error"):
+                    report.setdefault("warnings", []).append("Атрибуты пропущены. "+job["attributes"]["error"])
                 _cache_result(job, report)
                 retain_job = True
                 runtime.result_object = None
@@ -497,6 +528,8 @@ def _finish_job(context, job):
             text.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     finally:
         runtime.busy = False
+        if job["operation"] == "heatmap" and _LAST_REPAIR:
+            runtime.operation = "repair"
         if job.get("timer") is not None:
             context.window_manager.event_timer_remove(job["timer"])
         if not retain_job:
@@ -506,15 +539,17 @@ def _finish_job(context, job):
 
 
 def _begin(context, operation, operator, force_no_sharp=False, request_voxels=False, request_plane=False):
-    global _ACTIVE, _ADVICE
+    global _ACTIVE
     if _ACTIVE is not None:
         operator.report({"WARNING"}, "MeshRepair уже выполняет задачу.")
         return {"CANCELLED"}
     if request_plane and not _plane_offer(context):
         operator.report({"WARNING"}, "Выделение или настройки изменились. Проверьте сетку заново.")
         return {"CANCELLED"}
+    if operation != "heatmap" and heatmap.previewing():
+        heatmap.hide()
     if operation == "check":
-        _ADVICE = None
+        _SCENES.pop(context.scene.session_uid, None)
     settings = context.scene.mesh_repair_settings
     runtime = _runtime(context)
     rebuild_back = request_voxels and runtime.voxel_retry_available and runtime.voxelize_capped_relief
@@ -566,19 +601,30 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
         if operation == "heatmap":
             if _LAST_REPAIR is None:
                 raise ValueError("Сначала исправьте модель.")
-            for key in ("source", "settings", "vertices", "result_object", "quality_mm", "mm_per_unit", "regions"):
+            for key in ("source", "settings", "vertices", "quality_mm", "mm_per_unit", "regions"):
                 job[key] = _LAST_REPAIR[key]
-            _validate_map_geometry(job)
+            if _LAST_REPAIR.get("pending"):
+                job["preview"] = True
+            else:
+                job["result_object"] = _LAST_REPAIR["result_object"]
+                _validate_map_geometry(job)
         else:
-            export = write_selected_stl(context, job["source"], "SCENE")
+            attrs = job["attributes"] = {} if operation == "repair" else None
+            export = write_selected_stl(context, job["source"], "SCENE", attributes=attrs)
             job["mm_per_unit"] = export["mm_per_blender_unit"]
             plane_offered = operation == "repair" and bool(_plane_offer(context))
             previous = _current_advice(context) if operation == "repair" else None
-            prepared = _ADVICE.get("prepared") if previous else None
-            _ADVICE = {"key": _selection_key(context), "job_id": job["id"], "report": previous,
+            prepared = _checked(context).get("prepared") if previous else None
+            # Bound in-memory trial arrays even when many scenes have been checked.
+            for entry in _SCENES.values():
+                entry.pop("prepared", None)
+            _SCENES[context.scene.session_uid] = {"key": _selection_key(context), "job_id": job["id"], "report": previous,
                        "watched": {uid for obj in context.selected_objects if obj.type == "MESH"
                                    for uid in (obj.session_uid, obj.data.session_uid)}}
             values = _settings_dict(settings, force_no_sharp, request_voxels)
+            if (operation == "repair" and not (request_voxels or request_plane or force_no_sharp)
+                    and settings.use_suggestion and previous and previous.get("use_on_repair")):
+                job["quality_mm"] = values["quality_mm"] = previous["use_on_repair"]
             if request_plane:
                 values["request_plane"] = True
             elif plane_offered:
@@ -586,7 +632,7 @@ def _begin(context, operation, operator, force_no_sharp=False, request_voxels=Fa
             elif previous and previous.get("origin") == "check" and previous.get("curve", {}).get("complete"):
                 values["checked_advice"] = previous
                 if (prepared and not request_voxels and not force_no_sharp
-                        and previous["surface_trial"]["quality_mm"] == settings.quality_mm):
+                        and previous["surface_trial"]["quality_mm"] == values["quality_mm"]):
                     job["core_dir"].mkdir()
                     for name, data in zip(checked_repair.FILES, prepared):
                         (job["core_dir"] / name).write_bytes(data)
@@ -698,7 +744,7 @@ def _advised_quality(context, advice):
     if not advice or advice.get("status") != "recommended":
         return None
     if _runtime(context).voxel_retry_available:
-        return advice.get("tested_surface_mm") or advice.get("voxel_mm")
+        return advice.get("tested_surface_mm")
     if advice.get("stop_reason") or advice.get("surface_trial", {}).get("status") in {"rejected", "unavailable"}:
         return None
     return advice.get("surface_mm")
@@ -764,15 +810,14 @@ class MESH_REPAIR_OT_stop(Operator):
         return {"FINISHED"}
 
 
-class MESH_REPAIR_OT_retry_import(Operator):
-    bl_idname = "mesh_repair.retry_import"
-    bl_label = "Добавить в сцену"
-    bl_description = "Добавить последнюю проверенную сетку без повторного ремонта"
+class _PlaceSnapshot:
+    review = False
 
     @classmethod
     def poll(cls, context):
         return (_ACTIVE is None and _pending_result() and context.mode == "OBJECT"
-                and context.scene.session_uid == _LAST_REPAIR["scene_uid"])
+                and context.scene.session_uid == _LAST_REPAIR["scene_uid"]
+                and bool(_LAST_REPAIR.get("requires_confirmation")) == cls.review)
 
     def execute(self, context):
         runtime = _runtime(context)
@@ -789,7 +834,8 @@ class MESH_REPAIR_OT_retry_import(Operator):
         text = bpy.data.texts.get(runtime.report_text)
         if text:
             report = json.loads(text.as_string())
-            if "review_peak" in job:
+            if self.review:
+                job["requires_confirmation"] = False
                 report.update(requires_confirmation=False, confirmed_by_user=True)
             else:
                 report["previous_import_error"] = report.pop("error", "")
@@ -801,8 +847,21 @@ class MESH_REPAIR_OT_retry_import(Operator):
         return {"FINISHED"}
 
 
-class MESH_REPAIR_OT_save_result(Operator, ExportHelper):
-    bl_idname = "mesh_repair.save_result"
+class MESH_REPAIR_OT_accept_result(_PlaceSnapshot, Operator):
+    bl_idname = "mesh_repair.accept_result"
+    bl_label = "Принять вариант"
+    bl_description = "Добавить проверенный на пересечения вариант с указанным отклонением, сохранив исходники"
+    review = True
+
+
+class MESH_REPAIR_OT_add_to_scene(_PlaceSnapshot, Operator):
+    bl_idname = "mesh_repair.add_to_scene"
+    bl_label = "Добавить в сцену"
+    bl_description = "Повторить импорт проверенной сетки без нового ремонта"
+
+
+class MESH_REPAIR_OT_export_stl(Operator, ExportHelper):
+    bl_idname = "mesh_repair.export_stl"
     bl_label = "Сохранить STL"
     bl_description = "Сохранить результат ремонта в миллиметрах без последующих правок в сцене"
     filename_ext = ".stl"
@@ -810,8 +869,8 @@ class MESH_REPAIR_OT_save_result(Operator, ExportHelper):
 
     @classmethod
     def poll(cls, context):
-        return (_ACTIVE is None and _LAST_REPAIR is not None and
-                (_pending_result() or (_runtime(context).operation == "repair"
+        return (_ACTIVE is None and _LAST_REPAIR is not None and context.scene.session_uid == _LAST_REPAIR["scene_uid"] and
+                (_pending_result() or (_runtime(context).operation in {"repair", "heatmap"}
                  and _runtime(context).report_text == _LAST_REPAIR["report_name"])))
 
     def invoke(self, context, event):
@@ -847,6 +906,8 @@ class MESH_REPAIR_OT_save_report(Operator, ExportHelper):
 
 
 def _map_target(context):
+    if _pending_result():
+        return None
     obj = context.view_layer.objects.active
     return obj if heatmap.available(obj) else _runtime(context).result_object
 
@@ -872,6 +933,8 @@ class MESH_REPAIR_OT_view_deviation(_MeshRepairModal, Operator):
     @classmethod
     def poll(cls, context):
         obj = _map_target(context)
+        if _pending_result():
+            return not bpy.app.background and MESH_REPAIR_OT_export_stl.poll(context)
         return _ACTIVE is None and (heatmap.available(obj) or (
             obj is not None and _LAST_REPAIR is not None and obj == _LAST_REPAIR.get("result_object")))
 
@@ -899,19 +962,20 @@ class MESH_REPAIR_OT_details(Operator):
     def draw(self, context):
         import textwrap
 
-        for line in textwrap.wrap(_runtime(context).message, width=60):
-            self.layout.label(text=line)
+        runtime = _runtime(context)
+        content = [runtime.message]
+        text = bpy.data.texts.get(runtime.report_text)
+        if text:
+            try:
+                content.extend(json.loads(text.as_string()).get("warnings", [])[:12])
+            except (ValueError, TypeError):
+                pass
+        for message in content:
+            for line in textwrap.wrap(str(message), width=60):
+                self.layout.label(text=line)
 
     def execute(self, context):
         return {"FINISHED"}
-
-
-def _stage_label(runtime):
-    if runtime.stage == "Ошибка импорта":
-        return "Сетка не добавлена в сцену"
-    if runtime.stage == "Ошибка" and runtime.operation == "repair":
-        return "Ремонт не завершён"
-    return runtime.stage
 
 
 def _metric(layout, label, value):
@@ -923,119 +987,114 @@ def _metric(layout, label, value):
     right.label(text=str(value))
 
 
+def _mm(value):
+    return f"{value:.5g}".replace(".", ",") + " мм"
+
+
+def _lines(box, text, width):
+    for line in textwrap.wrap(text, width=max(14, int((width - 32) / 7))):
+        box.label(text=line)
+
+
 def _draw_advice(box, context, width):
-    advice = _current_advice(context)
-    if not advice:
+    hint = _current_advice(context)
+    if not hint:
         return
-    runtime = _runtime(context)
-    settings = context.scene.mesh_repair_settings
-    line_width = max(12, int((width - 30) / 7))
+    if hint.get("reason") == "wall_floor_conflict":
+        _lines(box, "Тонкая стенка требует меньшего допуска, чем задано для печати.", width)
+        for key, label in (("detail", "Стенка"), ("production", "Печать")):
+            q = hint.get(key + "_option_mm")
+            if q:
+                box.operator("mesh_repair.choose_limit", text=label + " · " + _mm(q)).geometry = key == "detail"
+    elif hint.get("reason") == "repair_floor_conflict":
+        _lines(box, "Пробный ремонт не уложился в допуск для сохранения деталей.", width)
+    else:
+        value = _advised_quality(context, hint)
+        if value is not None:
+            checked = hint.get("surface_trial", {}).get("status") == "verified"
+            box.label(text="Проверен ремонт" if checked else "Оценка по модели")
+            _metric(box, "Допуск", _mm(value))
+            if not hint.get("use_on_repair"):
+                box.operator("mesh_repair.apply_tolerance")
+        elif hint.get("surface_trial", {}).get("status") == "rejected":
+            _lines(box, "Проба не прошла проверку. Сохранён ручной допуск.", width)
+        elif hint.get("stop_reason") or hint.get("status") == "unavailable":
+            _lines(box, "Оценка неполная. Сохранён ручной допуск.", width)
+    samples = hint.get("repair_probe", {}).get("options", ())
+    for row in samples:
+        _metric(box, _mm(row["q"]), f'{row["solved"]} из {row["solved"]+row["unresolved"]} мест')
 
-    def note(message):
-        for line in textwrap.wrap(message, width=line_width):
-            box.label(text=line)
 
-    def mm(value):
-        return f"{value:.4f}".rstrip("0").rstrip(".").replace(".", ",") + " мм"
+def _result_state(runtime, job):
+    if job and job.get("pending"):
+        return "Результат не принят"
+    if job:
+        return "Результат готов"
+    return "Расчёт не дал сетки"
 
-    if runtime.voxel_retry_available:
-        faces = advice.get("preflight_faces")
-        if faces:
-            count = (f"{faces/1e9:.2f} млрд" if faces >= 1e9 else
-                     f"{faces/1e6:.1f} млн" if faces >= 1e6 else
-                     f"{faces/1e3:.0f} тыс." if faces >= 1e4 else str(faces))
-            _metric(box, "Граней вокселей", "≈ " + count.replace(".", ","))
-        if advice.get("tested_surface_mm") is not None:
-            _metric(box, "Проба без вокселей", mm(advice["tested_surface_mm"]))
-            if _advised_quality(context, advice) is not None:
-                box.operator("mesh_repair.apply_tolerance", text="Применить допуск")
-            else:
-                note("Проверьте сохранность деталей")
-            return
-    metrics = current_metrics(advice, settings.quality_mm)
-    lower_bound = metrics.get("voxel_ratio_lower_bound", advice.get("voxel_ratio_lower_bound"))
-    if lower_bound is not None and runtime.voxel_retry_available:
-        _metric(box, "Воксели / исходник", f"≈ {lower_bound:,.0f}×".replace(",", " "))
-    if metrics:
-        fraction = metrics["remaining_fraction"]
-        if fraction is not None:
-            _metric(box, "Грани после QEM", "< 1 %" if 0 < fraction < .01 else f"≈ {fraction:.0%}")
-        threshold = advice["curve"]["q90"]
-        if threshold["mm"] is not None:
-            sign = {"below": "< ", "above": "> "}.get(threshold["bound"], "≈ ")
-            _metric(box, "Порог 90 %", sign + mm(threshold["mm"]))
-        ratio = metrics["voxel_ratio"]
-        if ratio is not None and settings.offer_voxels:
-            _metric(box, "Воксели / QEM", "< 1×" if ratio < 1 else f"≈ {ratio:,.0f}×".replace(",", " "))
-        if metrics["below_useful_range"]:
-            note("Для упрощения допуск излишне мал")
-        if runtime.voxel_retry_available and ratio is not None and ratio > RATIO_TARGET:
-            target = advice.get("cost_target_mm")
-            if target is not None:
-                if advice.get("voxel_mm") != target:
-                    _metric(box, "Воксели ≤ 100×", mm(target))
-                if advice.get("cost_target_exceeds_detail"):
-                    note("Шаг превышает предел для сохранения деталей")
-                elif advice.get("voxel_detail_limit_mm") is None:
-                    note("Для этого шага проверьте толщину")
-            elif advice["curve"]["complete"]:
-                note("В диапазоне до 0,5 мм выше 100×")
 
-    q = _advised_quality(context, advice)
-    trial = advice.get("surface_trial", {}).get("status")
-    if not runtime.voxel_retry_available and q is None and advice.get("status") == "recommended":
-        _metric(box, "По деталям", mm(advice["surface_mm"]))
-        note("Пробный ремонт не прошёл проверку" if trial == "rejected" else "Проверка допуска не завершена")
+def _outcome(layout, context, runtime, width, job):
+    box = layout.box()
+    box.label(text=_result_state(runtime, job))
+    if not job:
+        if runtime.retry_available:
+            _lines(box, "Острые грани не восстановлены. Повторите без этой настройки.", width)
+        elif runtime.voxel_retry_available:
+            _lines(box, "Открытый контур." if "контура" in runtime.stage else "Поверхностный ремонт не прошёл проверку.", width)
+            _lines(box, runtime.message, width)
+            _draw_advice(box, context, width)
+        elif _plane_offer(context):
+            _lines(box, "Открытый тыл рельефа.", width)
+        else:
+            _lines(box, runtime.message[:190] or "Проверьте масштаб, координаты и исходный файл.", width)
+        if runtime.message:
+            box.operator("mesh_repair.details", icon="INFO")
         return
-    probe = advice.get("repair_probe", {})
-    if probe.get("samples"):
-        rate = sum(s["required_mm"] is not None and s["required_mm"] <= settings.quality_mm for s in probe["samples"])
-        _metric(box, "Проба участков", f"{rate} / {len(probe['samples'])}")
-    if advice.get("status") == "estimate_only":
-        if not runtime.voxel_retry_available and advice["surface_mm"] is not None:
-            _metric(box, "По кривой QEM", mm(advice["surface_mm"]))
-        note("Проверка деталей не завершена")
-        return
-    if (runtime.voxel_retry_available and advice.get("status") == "recommended"
-            and (metrics.get("voxel_ratio") or 0) > RATIO_TARGET and q is None
-            and advice.get("voxel_detail_limit_mm") is not None):
-        _metric(box, "Для деталей ≤", mm(advice["voxel_detail_limit_mm"]))
-        return
-    if q is None:
-        if advice.get("reason") == "wall_floor_conflict":
-            _metric(box, "Размер детали", mm(advice["limiting"]["size_mm"]))
-            _metric(box, "Для геометрии ≤", mm(advice["detail_limit_mm"]))
-            _metric(box, "Для печати ≥", mm(advice["physical_floor_mm"]))
-            if advice.get("detail_option_mm") is not None:
-                button = box.operator("mesh_repair.choose_limit", text="Деталь " + mm(advice["detail_option_mm"]))
-                button.geometry = True
-            if advice.get("production_option_mm") is not None:
-                button = box.operator("mesh_repair.choose_limit", text="Печать " + mm(advice["production_option_mm"]))
-                button.geometry = False
-        message = {
-            "time_budget": "Недостаточно измерений за отведённое время",
-            "wall_floor_conflict": "Проверьте толщину стенки перед печатью",
-            "repair_floor_conflict": "Локальные пробы не подтвердили допуск. Доступен ремонт всей сборки",
-            "measured_detail_conflict": "На минимальном шаге теряется измеренная деталь",
-            "flat": "Плоская поверхность без толщины",
-            "precision": "Нижняя граница выше диапазона допуска",
-        }.get(advice.get("reason"), "Допуск оценить не удалось")
-        if runtime.voxel_retry_available and advice.get("status") == "recommended":
-            message = ("Шаг для деталей ниже допустимого" if advice.get("voxel_below_minimum")
-                       else "Толщина для вокселей не подтверждена")
-        note(message)
-        return
-    label = "Рекомендуется"
-    if runtime.voxel_retry_available:
-        label = "Воксели ≤ 100×" if q == advice.get("cost_target_mm") else "Для вокселей"
-    elif trial == "verified":
-        label = "Проверен ремонт"
-    _metric(box, label, mm(q))
-    if advice.get("confidence") == "limited" and (trial != "verified" or runtime.voxel_retry_available):
-        box.label(text="Оценка ограничена")
-    if abs(settings.quality_mm - q) > .00001:
-        title = "Задать шаг вокселей" if runtime.voxel_retry_available else "Применить допуск"
-        box.operator("mesh_repair.apply_tolerance", text=title)
+    verdict = job["verdict"]
+    grade = verdict.get("class", "C")
+    peak = verdict.get("max_mm")
+    _metric(box, "Класс " + grade, {"A": "Доказано", "B": ("Локально" if verdict.get("level") == "LOCAL" else "Измерено"),
+                                    "C": "С оговоркой"}.get(grade, ""))
+    _metric(box, "Допуск", _mm(job["quality_mm"]))
+    if peak is not None:
+        _metric(box, "Отклонение", _mm(peak))
+    if job.get("fragments"):
+        _metric(box, "Склеено фрагментов", job["fragments"]["components"])
+    if job["requires_confirmation"]:
+        why = verdict.get("why")
+        if why in {"volume_changed", "occupancy_changed"}:
+            reason = "Объём или заполнение отличаются от исходника."
+        elif peak is None:
+            reason = ("Не хватило вычислительного бюджета для измерения." if why == "budget_spent"
+                      else "Измерить отклонение не удалось.")
+        elif peak > job["quality_mm"]:
+            reason = "Превышение на " + _mm(peak-job["quality_mm"]) + "."
+        else:
+            reason = "Проверка формы не завершена."
+        _lines(box, reason + " Проверьте сетку перед принятием.", width)
+    if job.get("regions") and grade in {"B", "C"}:
+        _metric(box, "Точек в отчёте", len(job["regions"]))
+    if runtime.has_result:
+        _metric(box, "Грани до", f"{runtime.triangles_before:,}")
+        _metric(box, "Грани после", f"{runtime.triangles_after:,}")
+        _metric(box, "Тела", f"{runtime.components_before} → {runtime.components}")
+        _metric(box, "Дыры", runtime.boundary_loops)
+        _metric(box, "Пересечения", runtime.intersections)
+        _metric(box, "Вычисления", runtime.backend)
+    if job.get("pending"):
+        if job["requires_confirmation"]:
+            box.operator("mesh_repair.accept_result", text="Принять вариант", icon="ADD")
+        else:
+            _lines(box, "Импорт не завершён. Сетка сохранена.", width)
+            box.operator("mesh_repair.add_to_scene", icon="ADD")
+            box.operator("mesh_repair.details", icon="INFO")
+    if MESH_REPAIR_OT_view_deviation.poll(context):
+        box.operator("mesh_repair.view_deviation", text="Скрыть карту" if heatmap.active(_map_target(context))
+                     else "Карта отклонений", icon="SHADING_RENDERED")
+    box.operator("mesh_repair.export_stl", icon="EXPORT")
+    if runtime.warning_count:
+        _metric(box, "Предупреждения", runtime.warning_count)
+        box.operator("mesh_repair.details", icon="INFO")
 
 
 class MESHREPAIR_PT_panel(Panel):
@@ -1049,127 +1108,70 @@ class MESHREPAIR_PT_panel(Panel):
         layout = self.layout
         settings = context.scene.mesh_repair_settings
         runtime = _runtime(context)
-        selected = sum(1 for obj in context.selected_objects if obj.type == "MESH")
         layout.operator_context = "INVOKE_DEFAULT"
-        layout.operator("mesh_repair.check_selected", icon="VIEWZOOM")
-        box = layout.box()
-        _metric(box, "Выбрано", selected)
         width = getattr(context.region, "width", 220) / max(1., context.preferences.system.ui_scale)
-        for line in textwrap.wrap(_stage_label(runtime), width=max(12, int((width - 30) / 7))):
-            box.label(text=line)
         if runtime.busy:
+            box = layout.box()
+            _lines(box, runtime.stage, width)
             elapsed = int(time.monotonic() - _ACTIVE["started"]) if _ACTIVE else 0
             box.progress(factor=runtime.progress / 100, type="BAR",
                          text=f"{runtime.progress}%   {elapsed//60}:{elapsed%60:02}")
             box.operator("mesh_repair.stop", icon="CANCEL")
-        if runtime.has_result and not runtime.voxel_retry_available:
-            _metric(box, "Грани до", f"{runtime.triangles_before:,}")
-            if runtime.triangles_after != runtime.triangles_before:
-                _metric(box, "Грани после", f"{runtime.triangles_after:,}")
-            _metric(box, "Оболочки", runtime.components)
-            if runtime.cavity_count >= 0:
-                label = "Найдено полостей" if runtime.operation == "check" else "Сохранено полостей"
-                _metric(box, label, runtime.cavity_count)
-            _metric(box, "Дыры", runtime.boundary_loops)
-            if runtime.back_contours:
-                _metric(box, "Тыл закрыт · контуров", runtime.back_contours)
-            _metric(box, "Пересечения", f"{runtime.intersections:,}")
-            if runtime.folded_patches:
-                _metric(box, "Складки", runtime.folded_patches)
-            _metric(box, "Вычисления", runtime.backend)
-            if runtime.warning_count:
-                _metric(box, "Предупреждения", runtime.warning_count)
-        if runtime.voxel_retry_available and not runtime.retry_available:
-            for line in textwrap.wrap(runtime.message, width=max(12, int((width - 30) / 7))):
-                box.label(text=line)
-        elif runtime.message and (runtime.stage.startswith("Ошибка") or runtime.retry_available):
-            if runtime.stage == "Ошибка" and runtime.operation == "repair":
-                for line in textwrap.wrap(runtime.message.split(". ")[0][:110], width=max(12, int((width - 30) / 7))):
-                    box.label(text=line)
-            box.operator("mesh_repair.details", icon="INFO")
-        if not runtime.busy and _pending_result():
-            box.label(text=_LAST_REPAIR["result_name"], icon="MESH_DATA")
-            if "review_peak" in _LAST_REPAIR:
-                _metric(box, "Задано, мм", f"{_LAST_REPAIR['quality_mm']:.5g}")
-                measured = _LAST_REPAIR["review_peak"]
-                _metric(box, "Измерено, мм", "Нет данных" if measured is None else f"{measured:.5g}")
-                regions = [p for p in _LAST_REPAIR.get("regions", ()) if "point_mm" in p and "distance_mm" in p]
-                if regions:
-                    peak = max(regions, key=lambda p: p["distance_mm"])
-                    for axis, value in zip("XYZ", peak["point_mm"]):
-                        _metric(box, axis + ", мм", f"{value:.6g}")
-                box.operator("mesh_repair.retry_import", text="Принять вариант", icon="ADD")
-            else:
-                box.operator("mesh_repair.retry_import", icon="ADD")
-            box.operator("mesh_repair.save_result", icon="EXPORT")
-        if not runtime.busy and (runtime.operation == "check" or runtime.voxel_retry_available):
-            _draw_advice(box, context, width)
-        column = layout.column()
-        column.enabled = not runtime.busy
-        column.prop(settings, "quality_mm")
-        plane = None if runtime.busy else _plane_offer(context)
-        if plane:
-            option = column.box()
-            normal = plane["normal"]
-            axis = max(range(3), key=lambda i: abs(normal[i]))
-            side = ("+" if normal[axis] > 0 else "−") + "XYZ"[axis]
-            option.label(text="Рельеф со стороны " + side)
-            for line in textwrap.wrap("Поднутрения и скрытые углубления рельефа заполнятся.", width=max(12, int((width-30)/7))):
-                option.label(text=line)
-            minimum = plane["minimum_quality_mm"]
-            if settings.quality_mm + 1e-8 < minimum:
-                _metric(option, "Допуск от", f"{minimum:g} мм".replace(".", ","))
-            action = option.row()
-            action.enabled = settings.quality_mm + 1e-8 >= minimum
-            action.operator("mesh_repair.close_plane", icon="MESH_PLANE")
-        row = column.row()
-        row.scale_y = 1.7
-        row.operator("mesh_repair.repair_selected", icon="MOD_REMESH")
-        if runtime.retry_available or runtime.voxel_retry_available:
-            label = "Повтор без острых рёбер" if runtime.retry_available else "Запустить воксельный ремонт"
-            retry = column.operator("mesh_repair.repair_selected", text=label, icon="FILE_REFRESH")
-            retry.force_no_sharp = runtime.retry_available
-            retry.request_voxels = runtime.voxel_retry_available
-        target = _map_target(context)
-        if target is not None:
-            column.operator("mesh_repair.view_deviation", text="Скрыть отклонения" if heatmap.active(target)
-                            else "Посмотреть отклонения", icon="SHADING_RENDERED")
-        if heatmap.active(target) and target is not None:
-            legend = layout.box()
-            quality = target.get("mesh_repair_map_quality_mm", .02)
-            legend.label(text="Результат → исходник")
-            _metric(legend, "Синий", "0 мм")
-            _metric(legend, "Зелёный", f"{quality:g} мм")
-            _metric(legend, "Красный ≥", f"{2 * quality:g} мм")
-            _metric(legend, "Максимум", f"{target.get('mesh_repair_map_max_mm', 0):.4g} мм")
-        layout.prop(settings, "show_advanced", text="Расширенные настройки",
+            return
+
+        layout.prop(settings, "purpose", text="" if width < 260 else "Назначение", expand=width >= 340)
+        hint = _current_advice(context)
+        suggested = (hint or {}).get("use_on_repair")
+        proposed = suggested if settings.use_suggestion else None
+        if suggested:
+            layout.prop(settings, "use_suggestion", text="По проверке · " + _mm(suggested))
+        q = proposed or settings.quality_mm
+        layout.prop(settings, "quality_mm", text="Вручную, мм" if proposed else "Допуск, мм")
+        row = layout.row(align=True)
+        row.prop(settings, "simplify_curved", text="Упрощать")
+        if settings.simplify_curved:
+            row.prop(settings, "simplify_factor", text="")
+            _metric(layout, "Цель", _mm(.95*q*settings.simplify_factor))
+        layout.operator("mesh_repair.check_selected", icon="VIEWZOOM")
+        if runtime.operation == "check" and _checked(context):
+            box = layout.box()
+            if runtime.has_result:
+                _metric(box, "Грани", f"{runtime.triangles_before:,}")
+                _metric(box, "Тела", runtime.components)
+                _metric(box, "Дыры", runtime.boundary_loops)
+                _metric(box, "Пересечения", runtime.intersections)
+                _draw_advice(box, context, width)
+            elif runtime.message:
+                _lines(box, runtime.message[:190], width)
+        button = layout.row()
+        button.scale_y = 1.55
+        retry = runtime.retry_available and bool(_checked(context))
+        text = "Без острых граней" if retry else "Исправить выбранное"
+        button.operator("mesh_repair.repair_selected", text=text, icon="MOD_TRIANGULATE").force_no_sharp = retry
+        if _plane_offer(context):
+            normal = _plane_offer(context).get("normal")
+            if normal:
+                axis = max(range(3), key=lambda i: abs(normal[i]))
+                _metric(layout, "Лицевая сторона", ("+" if normal[axis] > 0 else "−") + "XYZ"[axis])
+            _lines(layout, "Закрытие плоскостью заполнит скрытые углубления.", width)
+            layout.operator("mesh_repair.close_plane", icon="MESH_PLANE")
+        job = _LAST_REPAIR if MESH_REPAIR_OT_export_stl.poll(context) else None
+        if job or (runtime.operation == "repair" and runtime.report_text and _checked(context)):
+            _outcome(layout, context, runtime, width, job)
+        if runtime.voxel_retry_available and settings.voxel_mode != "off" and _checked(context):
+            layout.operator("mesh_repair.repair_selected", text="Запустить воксели").request_voxels = True
+        layout.prop(settings, "show_advanced", text="Дополнительно",
                     icon="TRIA_DOWN" if settings.show_advanced else "TRIA_RIGHT", emboss=False)
         if settings.show_advanced:
-            advanced = layout.box().column()
-            advanced.enabled = not runtime.busy
-            advanced.label(text="Разрешение производства")
-            advanced.prop(settings, "production_resolution_mm", text="мм")
-            advanced.prop(settings, "extend_relief_base")
-            advanced.prop(settings, "restore_sharp_edges")
-            advanced.prop(settings, "collapse_coplanar")
-            if settings.collapse_coplanar:
-                advanced.prop(settings, "coplanar_angle_deg")
-            advanced.prop(settings, "simplify_curved")
-            advanced.prop(settings, "strict_tolerance")
-            advanced.prop(settings, "weld_close_vertices")
-            advanced.prop(settings, "preserve_cavities")
-            advanced.prop(settings, "remove_small_shells")
-            advanced.prop(settings, "disable_cuda")
-            advanced.prop(settings, "local_voxel_patch")
-            advanced.prop(settings, "offer_voxels")
-            advanced.prop(settings, "hide_sources")
+            advanced = layout.box()
+            advanced.prop(settings, "preserve_cavities", text="Сохранять полости")
+            advanced.prop(settings, "restore_sharp_edges", text="Сохранять острые грани")
+            advanced.prop(settings, "remove_small_shells", text="Удалять мусор < " + _mm(2*q))
+            _lines(advanced, "Если ремонт поверхности не удался", width)
+            advanced.prop(settings, "voxel_mode", text="")
             advanced.label(text="Временная папка")
             advanced.prop(settings, "temp_directory", text="")
-            if not _pending_result() and MESH_REPAIR_OT_save_result.poll(context):
-                advanced.operator("mesh_repair.save_result", icon="EXPORT")
             if runtime.report_text:
-                advanced.separator()
-                advanced.label(text="Отчёт", icon="TEXT")
                 advanced.operator("mesh_repair.save_report", text="Сохранить JSON", icon="EXPORT")
 
 
@@ -1183,8 +1185,9 @@ _CLASSES = (
     MESH_REPAIR_OT_choose_limit,
     MESH_REPAIR_OT_stop,
     MESH_REPAIR_OT_save_report,
-    MESH_REPAIR_OT_retry_import,
-    MESH_REPAIR_OT_save_result,
+    MESH_REPAIR_OT_add_to_scene,
+    MESH_REPAIR_OT_accept_result,
+    MESH_REPAIR_OT_export_stl,
     MESH_REPAIR_OT_view_deviation,
     MESH_REPAIR_OT_details,
     MESHREPAIR_PT_panel,

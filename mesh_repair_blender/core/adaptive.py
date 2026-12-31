@@ -19,8 +19,16 @@ def retry(report, operation, deadline=math.inf):
     state = report.setdefault('adaptive_repair', {
         'attempts': [], 'max_attempts': MAX_ATTEMPTS, 'budget_seconds': EXTRA_SECONDS, 'elapsed_seconds': 0.})
     started = time.monotonic()
-    stop = min(deadline, started + EXTRA_SECONDS - state['elapsed_seconds'])
-    if len(state['attempts']) >= MAX_ATTEMPTS or stop <= started:
+    from .work import active, limit
+    job = active()
+    if job:
+        state.pop('budget_seconds', None)
+        state['max_attempts'] = MAX_ATTEMPTS + math.isqrt(report.get('before', {}).get('components', 1)) - 1
+        stop = deadline
+    else:
+        stop = min(deadline, started + EXTRA_SECONDS - state['elapsed_seconds'])
+    if len(state['attempts']) >= state['max_attempts'] or stop <= started:
+        limit('adaptive:'+operation, len(state['attempts'])+1, state['max_attempts'], 'retain_best')
         state['budget_exhausted'] = True
         yield None, stop
         return

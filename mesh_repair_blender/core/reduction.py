@@ -4,12 +4,11 @@ The check is relative to the repaired mesh, not the damaged input. It bounds eve
 triangle (both directions), rather than merely checking distances at mesh vertices.
 """
 import math
-import os
 import ctypes
 import io
 import struct
 import numpy as np
-from .compute import Projector, component_ids, cpu_count
+from .compute import Projector, component_ids
 
 
 SURFACE_SEED_SCALE = .95/2
@@ -187,7 +186,7 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
         # the compact planar finish runs unpartitioned. On a multi-million
         # face surface keep native parallelism, then validate seam geometry.
         params.subdivideParts = 1 if kind == 'coplanar' and before < 2_000_000 else \
-            min(os.cpu_count() or 1, cpu_count(), max(1, before // 25_000))
+            min(16, max(1, before // 50_000))
         start, end = 78 + 7 * index / len(requested), 78 + 7 * (index + 1) / len(requested)
         stage = 'Схлопывание плоских участков' if kind == 'coplanar' else 'Упрощение всей поверхности в пределах допуска'
         progress.update(start, stage)
@@ -201,6 +200,7 @@ def propose_reduction(mesh, mm, settings, progress, error_scale=1.0, *, preserve
             raise RuntimeError('Упрощение прервано.')
         progress.update(end, stage)
         stages.append({'kind': kind, 'angle_deg': angle, 'before': before,
+                       'parts': params.subdivideParts,
                        'after': candidate.topology.numValidFaces(),
                        'pass': index + 1, 'error_scale': error_scale,
                        'vertex_placement': 'optimal' if params.optimizeVertexPos else 'existing_endpoint',

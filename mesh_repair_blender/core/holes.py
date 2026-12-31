@@ -251,7 +251,13 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
     """Defer colliding patches only when the caller owns repair/rollback."""
     from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
+    from .work import limit
     work = mesh  # Every patch is tried on a private copy below.
+    # Independent tiny holes are batched first. Each remaining single
+    # trial costs one copy of the current solid, even for one triangle.
+    n = mesh.topology.numValidFaces()
+    copies = max(8, min(2048, 36_000_000//max(1, n))) if time_budget_seconds > 0 else 0
+    deadline = float('inf') if copies else started
     loops = list(mesh.topology.findHoleRepresentiveEdges())
     report = {'holes_before': len(loops), 'filled': 0, 'rejected': 0, 'skipped': 0,
               'max_diameter_mm': max_diameter_mm, 'max_boundary_edges': max_boundary_edges,
@@ -260,17 +266,21 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
               'patch_self_intersecting_faces': 0, 'details': []}
     target_edge = max(2*quality_mm, .05)
     grouped = set()
+    spent = 0
+    report['copy_budget'] = copies
     for group in coplanar_groups(mesh, loops, mm, quality_mm, max(max_boundary_edges, max_patch_faces+2)):
         indices = group['indices']
         grouped.update(indices)  # Never replace a failed ring-shaped cap with separate disks.
         area = float(np.linalg.norm(group['area_vector']))
         item = {'holes': [i+1 for i in indices], 'method': 'joint_planar_contours', 'expected_area_mm2': area}
         report['details'].append(item)
-        if time.monotonic()-started >= time_budget_seconds:
+        if spent >= copies:
+            limit('holes:copies', spent+1, copies, 'per_body_capping')
             report['skipped'] += len(indices)
-            item['reason'] = 'hole_fill_time_budget'
+            item['reason'] = 'hole_fill_work_budget'
             continue
         try:
+            spent += 1
             work, count = fill_planar_group(work, [loops[i] for i in indices], area, max_patch_faces, mm)
             report['filled'] += len(indices)
             item.update(accepted=True, patch_triangles=count)
@@ -279,22 +289,24 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
             report['rejected'] += len(indices)
     if max_boundary_edges >= 4 and max_patch_faces >= 2:
         work = _batch_small_rims(work, mm, loops, grouped, min(target_edge, max_diameter_mm),
-                                started+time_budget_seconds, report)
+                                deadline, report)
     for index, edge in enumerate(loops):
         if index in grouped:
             continue
         progress(index/max(1, len(loops)))
         item = {'hole': index+1}
         report['details'].append(item)
-        if time.monotonic()-started >= time_budget_seconds:
+        if spent >= copies:
+            limit('holes:copies', spent+1, copies, 'per_body_capping')
             report['skipped'] += sum(i not in grouped for i in range(index, len(loops)))
-            item['reason'] = 'hole_fill_time_budget'
+            item['reason'] = 'hole_fill_work_budget'
             break
         # Accepted edits do not pack/reindex the mesh. A previous patch may have
         # closed a touching loop too; check its representative before proceeding.
         if work.topology.left(edge).valid():
             item['reason'] = 'already_closed'
             continue
+        spent += 1
         loop = mm.trackRightBoundaryLoop(work.topology, edge)
         if len(loop) > max_boundary_edges:
             # The general metric fill is expensive on long rims. For a
@@ -392,7 +404,7 @@ def fill_simple_holes(mesh, mm, quality_mm, progress=lambda value: None, emit=la
             item.update(reason='patch_native_error', detail=str(exc))
         if (job is not None and not flat and len(ids)-2 <= max_patch_faces and
                 item.get('reason') in {'patch_not_closed', 'patch_native_error', 'patch_work_limit'}):
-            alternative = _fixed_rim_retry(work, edge, len(ids), mm, job, started+time_budget_seconds)
+            alternative = _fixed_rim_retry(work, edge, len(ids), mm, job, deadline)
             if alternative is not None:
                 work = alternative
                 item.update(accepted=True, method='fixed_rim_retry', patch_triangles=len(ids)-2,

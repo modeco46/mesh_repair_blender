@@ -28,7 +28,7 @@ def main():
     assert not settings.preserve_cavities
     assert all(getattr(settings, name) for name in (
         "collapse_coplanar", "simplify_curved", "weld_close_vertices", "remove_small_shells", "hide_sources"))
-    assert not settings.restore_sharp_edges and not settings.disable_cuda and not settings.strict_tolerance
+    assert not settings.restore_sharp_edges and not hasattr(settings, "strict_tolerance") and not hasattr(settings, "disable_cuda")
     assert not settings.show_advanced and not hasattr(settings, "unit_mode")
     bpy.context.scene.unit_settings.system = "METRIC"
     bpy.context.scene.unit_settings.length_unit = "MILLIMETERS"

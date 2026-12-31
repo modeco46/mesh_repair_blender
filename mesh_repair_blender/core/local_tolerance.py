@@ -76,8 +76,10 @@ def locality(samples, mm, q, measured):
     centers = []
     directions = {}
     limit = LOCAL_FACTOR*q
+    samples = list(samples)
+    max_regions = max(MAX_REGIONS, math.isqrt(sum(m.topology.numValidFaces() for _, m, _ in samples))//24)
     result = {'accepted': False, 'nominal_mm': q, 'limit_mm': limit, 'max_deviation_mm': measured,
-              'radius_mm': radius, 'max_regions': MAX_REGIONS, 'area_fraction_limit': MAX_AREA_FRACTION,
+              'radius_mm': radius, 'max_regions': max_regions, 'area_fraction_limit': MAX_AREA_FRACTION,
               'centers_mm': centers, 'directions': directions}
 
     if not q < measured <= limit:
@@ -101,7 +103,7 @@ def locality(samples, mm, q, measured):
             for center in centers:
                 uncovered = uncovered[np.sum((uncovered-center)**2, axis=1) > radius**2]
             while len(uncovered):
-                if len(centers) == MAX_REGIONS:
+                if len(centers) >= max_regions:
                     result['reason'] = 'too_many_regions'
                     return result
                 center = uncovered[0].tolist()

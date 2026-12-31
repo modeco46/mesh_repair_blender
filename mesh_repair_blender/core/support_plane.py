@@ -5,6 +5,8 @@ All rim edges, including those of bores, must survive with their winding.
 """
 import numpy as np
 
+from .work import capacity, limit
+
 
 def _normals(v, f):
     a, b, c = v[f].transpose(1, 0, 2)
@@ -55,7 +57,11 @@ def _plate(mesh, hits, v, f, mm, q):
         if height.max() > band or height.min() >= -band:
             continue
         mask = (height >= -band)[f].all(axis=1)
-        if not mask[hits].any() or not 3 <= mask.sum() <= 32768:
+        cap = capacity(len(f))['sheet_faces']
+        if mask.sum() > cap:
+            limit('support_plane:faces', mask.sum(), cap, 'next_plane')
+            continue
+        if not mask[hits].any() or mask.sum() < 3:
             continue
         part = mm.MeshPart(mesh, mn.faceBitSetFromBools(mask))
         if len(mm.MeshComponents.getAllComponents(part)) == 1:
@@ -152,7 +158,11 @@ def _bound(v, old, new, axes, normal, shift, q, acceleration):
     if (_normals(v, new)[:, axes[2]]*sign <= 0).any():
         return
     back = old[_normals(v, old)[:, axes[2]]*sign <= 0]
-    if not 1 <= len(back) <= 4096:
+    cap = capacity(len(old))['exact_hits']
+    if len(back) > cap:
+        limit('support_plane:reversed', len(back), cap, 'local_repair')
+        return
+    if not len(back):
         return
     proof = verify_surface_bound(patch(back), patch(new), .25*q, max_checks=65536,
                                  acceleration=acceleration, one_way=True)
@@ -165,7 +175,11 @@ def _bound(v, old, new, axes, normal, shift, q, acceleration):
 def recover(mesh, hits, mm, q, acceleration):
     import manifold3d
     from meshlib import mrmeshnumpy as mn
-    if not 1 <= len(hits) <= 512:
+    caps = capacity(mesh.topology.numValidFaces())
+    if len(hits) > caps['plate_hits']:
+        limit('support_plane:hits', len(hits), caps['plate_hits'], 'local_repair')
+        return
+    if not len(hits):
         return
     v = mn.getNumpyVerts(mesh).astype(np.float64, copy=False)
     f = mn.getNumpyFaces(mesh.topology)
@@ -175,10 +189,17 @@ def recover(mesh, hits, mm, q, acceleration):
     mask, normal = plate
     old, sides = f[mask], f[~mask]
     boundary = _rim(old)
-    if not 3 <= len(boundary) <= 8192:
+    if len(boundary) > caps['fold_edges']:
+        limit('support_plane:rim', len(boundary), caps['fold_edges'], 'local_repair')
+        return
+    if len(boundary) < 3:
         return
     rings = list(_rings(boundary))
-    if len(rings) > 128 or min(map(len, rings)) < 3:
+    count_cap = 128+int(np.sqrt(len(old)))
+    if len(rings) > count_cap:
+        limit('support_plane:rings', len(rings), count_cap, 'local_repair')
+        return
+    if not rings or min(map(len, rings)) < 3:
         return
     k = int(np.abs(normal).argmax())
     backwards = _normals(v, old)[:, k]*normal[k] <= 0

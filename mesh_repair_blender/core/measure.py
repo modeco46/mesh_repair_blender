@@ -8,6 +8,7 @@ from .deviation import inside_flags
 from .policy import DoubleTree, Policy
 from .reduction import projection_arrays, triangle_upper_bounds
 from .surface_fit import MAX_SAMPLES
+from .work import capacity, limit
 
 CENTER = np.full((1, 3), 1./3)
 EDGE = (np.eye(3)+np.roll(np.eye(3), -1, axis=1))*.5
@@ -29,6 +30,7 @@ class Direction:
         self.bad = self.bad_vertices = self.unresolved = self.samples = 0
         self.regions = []
         self.remaining = 16384
+        self.max_sites = capacity(len(self.faces))['witnesses']
 
     def sample(self, xyz, faces, bary, kind, *, exact=False):
         from meshlib import mrmeshnumpy as mn
@@ -60,14 +62,14 @@ class Direction:
             self.vertex_peak = max(self.vertex_peak, peak)
             self.bad_vertices += len(bad)
         if len(bad):
-            worst = bad[np.argsort(-dist[bad], kind='stable')[:MAX_SAMPLES]]
+            worst = bad[np.argsort(-dist[bad], kind='stable')[:self.max_sites]]
             distances, nearest, projected = self.tree.query(xyz[worst])
             for i, face, p, d in zip(worst, nearest, projected, distances):
                 self.regions.append(dict(direction='exterior_to_result' if self.reverse else 'result_to_input',
                     type=kind, face=int(faces[i]), barycentric=bary[i].tolist(), point_mm=xyz[i].tolist(),
                     target_face=int(face), projection_mm=p.tolist(), distance_mm=float(d), excess_mm=float(d-self.q)))
             self.regions.sort(key=lambda r: (-r['distance_mm'], r['point_mm']))
-            del self.regions[MAX_SAMPLES:]
+            del self.regions[self.max_sites:]
         return ids.copy(), dist, inside
 
     def refine(self, face_ids, triangles, center_ids, depths=5):
@@ -168,7 +170,9 @@ def measure(source, candidate, mm, q, acceleration, audit, deadline=math.inf, *,
     back = Direction(source, candidate, mm, q, acceleration, not both_sides, deadline, reverse=True).run(a, refine)
     audit['vertices'] = dict(result_to_operands_mm=out.vertex_peak, exterior_to_result_mm=back.vertex_peak,
                              exterior_over_tolerance=back.bad_vertices, accepted=max(out.vertex_peak, back.vertex_peak) <= q)
-    regions = sorted(out.regions+back.regions, key=lambda r: (-r['distance_mm'], r['point_mm']))[:MAX_SAMPLES]
+    regions = sorted(out.regions+back.regions, key=lambda r: (-r['distance_mm'], r['point_mm']))[:max(out.max_sites, back.max_sites)]
+    if len(regions) < out.bad+back.bad:
+        limit('measurement:witnesses', out.bad+back.bad, len(regions), 'ranked_clusters')
     peak = max(out.peak, back.peak)
     unresolved = out.unresolved + back.unresolved
     decision = Policy(q, out.tree.diagonal).judge(peak, regions, bound=unresolved == 0)

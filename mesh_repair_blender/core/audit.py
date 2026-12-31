@@ -22,6 +22,11 @@ def advice(report):
     hint = report.get('tolerance_advice') or {}
     if not hint:
         return
+    limits = report.setdefault('limits_hit', [])
+    for part in (hint, hint.get('curve') or {}, hint.get('repair_probe') or {}):
+        for item in part.get('limits_hit', ()):
+            if item not in limits:
+                limits.append(item)
     tol = report.setdefault('tolerance', {})
     tol.update(floor=hint.get('physical_floor_mm', tol.get('floor')), wall_limit=hint.get('wall_limit_mm'),
                conflict=hint.get('reason') in ('wall_floor_conflict', 'repair_floor_conflict'),
@@ -57,7 +62,13 @@ def finish(report, settings):
     surface = report.get('review') or (after.get('outer_hull', after) if after.get('accepted')
                                        else seam.get('surface', {}))
     q = settings.quality_mm
-    report['occupancy'] = seam.get('occupancy', chosen.get('occupancy', {}))
+    review = report.get('review', {})
+    recovery = report.get('surface_recovery', {})
+    if recovery.get('accepted') and not seam:
+        seam = recovery
+        if not surface and not review:
+            surface = seam.get('surface', {})
+    report['occupancy'] = review.get('occupancy') or seam.get('occupancy', chosen.get('occupancy', {}))
     report['rounds'] = [dict(row, round=i+1) for i, row in enumerate(seam.get('rounds', []))]
     orientation = report.get('orientation', {})
     report['deleted'] = dict(skipped=report.get('loader', {}).get('skipped_faces', 0),
@@ -67,7 +78,9 @@ def finish(report, settings):
                              slivers=orientation.get('removed_degenerate_faces', 0),
                              fins=orientation.get('removed_fins', {}),
                              nested_solids=report.get('nested_solids', {}),
-                             shells=report.get('removed_shells', []))
+                             shells=report.get('removed_shells', []),
+                             supported_layers=report.get('boolean_layers', []),
+                             internal_lenses=report.get('boolean_lenses', []))
     report['timings'] = {}
     for stage in report.get('stage_timings', []):
         name = stage['name']
@@ -96,7 +109,7 @@ def finish(report, settings):
     if peak is None and report.get('requires_confirmation'):
         peak = surface.get('max_mm')
     if peak is not None:
-        peak = max(peak, surface.get('max_mm', 0.), surface.get('result_to_operands_mm', 0.))
+        peak = max(peak, surface.get('max_mm') or 0., surface.get('result_to_operands_mm') or 0.)
         for key in ('planar_finish', 'simplification'):
             stage = report.get(key, {})
             if stage.get('accepted'):
@@ -107,9 +120,33 @@ def finish(report, settings):
                 break
     canonical = report['canonical']
     identical = bool(canonical.get('sha256_out') and canonical.get('sha256_in') == canonical.get('sha256_out'))
-    decision = Policy(q, protected=protected(report, settings)).judge(peak, regions, bound=identical, allowance=allowance)
+    types = set()
+    if settings.preserve_cavities:
+        types.add('cavity')
+    if settings.request_plane or report.get('relief_backing', {}).get('accepted'):
+        types.add('projected_back')
+    if union.get('method') == 'contact_hull':
+        types.add('contact_hull')
+    if report.get('output_intersections', {}).get('method') == 'support_plane':
+        types.add('plane')
+    if (report['tolerance'].get('wall_limit') or math.inf) <= 1.12*q:
+        types.add('thin_wall')
+    report['tolerance']['protected_features'] = sorted(types)
+    decision = Policy(q, protected=protected(report, settings), defect_types=frozenset(types)).judge(
+        peak, regions, bound=identical, allowance=allowance)
+    decision.overlap_mm3 = report['occupancy'].get('overlap_mm3')
+    if review:
+        decision.why = review.get('why') or 'surface_distance'
+        decision.level = 'OVER' if peak is not None and peak > q else 'UNKNOWN'
+        decision.bound_valid = False
+    elif decision.level == 'UNKNOWN':
+        decision.why = source.get('error') or ('budget_spent' if report.get('limits_hit') else 'no_measurement')
+    elif decision.level == 'OVER':
+        decision.why = 'surface_distance'
     report['verdict'] = decision.record()
     report['verdict']['class'] = ('A' if decision.bound_valid else
-                                  {'STRICT': 'M', 'OVER': 'C', 'LOCAL': 'B', 'UNKNOWN': 'unknown'}[decision.level])
+                                  {'STRICT': 'B', 'OVER': 'C', 'LOCAL': 'B', 'UNKNOWN': 'C'}[decision.level])
+    report['verdict']['evidence'] = ('bound' if decision.bound_valid else 'local_exception'
+                                     if decision.level == 'LOCAL' else 'measured' if peak is not None else 'unavailable')
     report['verdict']['reference'] = 'source_exterior_and_checked_stages'
     report['regions'] = regions

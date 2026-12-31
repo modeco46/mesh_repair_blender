@@ -53,7 +53,12 @@ def _cap_loop(part, ring, mm, deadline):
 
 def cap_remaining_rims(mesh, mm, settings, tracker, emit, max_loops=256, budget_seconds=40.):
     start = time.monotonic()
-    deadline = start+budget_seconds
+    deadline = math.inf if budget_seconds > 0 else start
+    from .work import limit
+    n = mesh.topology.numValidFaces()
+    max_loops = max(max_loops, math.isqrt(n))
+    if mesh.topology.findNumHoles() > max_loops:
+        limit('rims:contours', mesh.topology.findNumHoles(), max_loops, 'surface_recovery')
     report = {'attempted': True, 'accepted': False, 'loops': 0, 'methods': {}}
     try:
         surface = mm.MeshPart(mesh)

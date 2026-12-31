@@ -175,6 +175,13 @@ def main(argv=None, *, diagnostics_only=False) -> int:
                              checkpoint=lambda data: channel.send("diagnostic", data))
             else:
                 channel.send("progress", {"percent": 100, "stage": "Передача проверенной сетки"})
+            if (args.source.parent / 'corners.json').is_file():
+                import attributes
+                try:
+                    report['attribute_transfer'] = attributes.project(args.source, outputs)
+                except Exception as exc:
+                    (args.source.parent / 'result-corners.npz').unlink(missing_ok=True)
+                    report.setdefault('warnings', []).append('Не удалось перенести атрибуты. '+str(exc))
         report = clean_json(report)
         report_path = args.job_dir.parent / "report.json"
         _atomic_json(report_path, report)

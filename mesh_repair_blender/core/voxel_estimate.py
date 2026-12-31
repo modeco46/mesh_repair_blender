@@ -1,6 +1,5 @@
 """Preflight timing for a proposed volume reconstruction. Never allocate the requested grid here."""
 import math
-import time
 
 
 def wide_open_rim(mesh, mm, quality):
@@ -20,7 +19,6 @@ def wide_open_rim(mesh, mm, quality):
 
 def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda, *, measured_only=False):
     from .winding import winding_slabs
-    started = time.monotonic()
     # A dense field visits the entire box. A closed CPU band mostly scales
     # with surface area. Include marching cubes and assembly in both cases.
     seconds = max(1., faces/200_000 + cells/(90_000_000 if closed or cuda else 8_000_000))
@@ -45,13 +43,13 @@ def preflight_duration(mesh, mm, quality, cells, faces, closed, cuda, *, measure
             probe.voxelSize = quality*factor
             grid = mm.calcOriginAndDimensions(mesh.computeBoundingBox(), probe.voxelSize)
             count = math.prod(grid.dimensions)
-            if count > 220_000 or time.monotonic()-started > 1.:
+            if count > 220_000:
                 return result
             metrics = {}
-            sample = winding_slabs(mesh, mm, field, probe, metrics.update, deadline=started+1.5)
+            sample = winding_slabs(mesh, mm, field, probe, metrics.update)
             samples.append((count, sample.topology.numValidFaces(), metrics))
         count, triangles, metrics = samples[-1]
-        if measured_only and (cells > 64*count or faces > 64*triangles or time.monotonic()-started > 1.5):
+        if measured_only and (cells > 64*count or faces > 64*triangles):
             return result
         if triangles >= 16 and metrics['field_seconds'] > 0 and metrics['marching_cubes_seconds'] > 0:
             small_cells, small_faces, small = samples[0]
@@ -99,10 +97,9 @@ def closed_level_set_probe(mesh, mm, q, closing):
     """Try the intended OpenVDB operation at full resolution on one bounded contact."""
     from .boolean_seams import closed_patch
     from .engine import diagnostics, same_closed_surface_topology, topology_info, valid
-    deadline = time.monotonic()+2.
     record = {'accepted': False, 'voxel_size_mm': q}
     try:
-        hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh), lambda _: time.monotonic() < deadline)
+        hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(mesh))
         if not 0 < hits.count() <= 4096:
             return dict(record, reason='no_bounded_contact')
         pairs = mm.findSelfCollidingTriangles(mm.MeshPart(mesh, hits))
@@ -115,11 +112,10 @@ def closed_level_set_probe(mesh, mm, q, closing):
         patch, _ = closed_patch(mesh, region, mm)
         cells = math.prod(math.ceil(n/q)+4 for n in patch.computeBoundingBox().size())
         record.update(cells=cells, source_faces=region.count())
-        if cells > 250_000 or time.monotonic() >= deadline:
+        if cells > 250_000:
             return dict(record, reason='local_probe_budget')
         args = mm.OffsetParameters()
         args.voxelSize, args.signDetectionMode = q, mm.SignDetectionMode.OpenVDB
-        args.callBack = lambda _: time.monotonic() < deadline
         result = mm.doubleOffsetMesh(mm.MeshPart(patch), closing, -closing, args)
         checked = diagnostics(result, mm)
         if not valid(checked) or not same_closed_surface_topology(topology_info(patch, mm), checked):

@@ -132,7 +132,7 @@ def _blender_caps(bodies, mm, folder, deadline, audit):
             (root/'rims.json').write_text(json.dumps(packets), encoding='utf-8')
             cmd = [binary, '--background', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1',
                    '--python', str(helper), '--', str(root)]
-            run_solver(cmd, root, min(deadline, time.monotonic()+20.))
+            run_solver(cmd, root, deadline)
             patches = json.loads((root/'caps.json').read_text(encoding='utf-8'))
             return dict(zip(indices, patches, strict=True))
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -404,7 +404,7 @@ def try_relief_backing(mesh, info, mm, settings, tracker, report, folder):
             or (raw_voxels and not forks)):
         return None
     started = time.monotonic()
-    deadline = started + min(60., settings.union_max_seconds)
+    deadline = math.inf if settings.union_max_seconds > 0 else started
     audit = {'accepted': False, 'details': []}
     try:
         parts = (mesh,) if n == 1 else (mesh.cloneRegion(r) for r in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)))
@@ -635,7 +635,7 @@ def _close_backs(mesh, bodies, lower, upper, labels, supports, mm, settings, tra
             if (size > 1 and part.topology.numValidFaces() >= 5000 and not traced.any()
                     and not settings.strict_tolerance and not supports and 'manifold_rejection' not in cap_cache):
                 try:
-                    fast, _ = _arrangement(part, 'manifold', mm, folder, min(deadline, time.monotonic()+8.),
+                    fast, _ = _arrangement(part, 'manifold', mm, folder, deadline,
                                            interior_only_faces=hidden)
                 except (RuntimeError, ValueError, OSError, MemoryError, subprocess.TimeoutExpired) as exc:
                     audit['manifold_rejection'] = str(exc)[:160]

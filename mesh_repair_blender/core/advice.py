@@ -48,7 +48,7 @@ class _TrialProgress:
         return True
 
     def callback(self, *unused):
-        return lambda _: time.monotonic() < self.deadline
+        return lambda _: True
 
 
 def fallback(reason="time_budget"):
@@ -728,6 +728,12 @@ def recommend(mesh, mm, settings, info, geometry, deadline, on_valid=None):
     ceiling = min(MAX_QUALITY, limiting["surface_limit_mm"]) if limiting else MAX_QUALITY
     scale = math.sqrt(info["area_mm2"])
     target, reason = base["surface_mm"], base["reason"]
+    if settings.purpose == 'detail' and hard is not None:
+        target = min(target, hard['surface_limit_mm'])
+    elif settings.purpose == 'relief':
+        relief = [item for item in usable if item['kind'] == 'relief']
+        if relief:
+            target = min(target, min(item['surface_limit_mm'] for item in relief))
     # Curvature and relief caps are geometric predictors. Allow a measured
     # QEM proposal above such a cap only after its limiting witness is tested.
     proposed = target

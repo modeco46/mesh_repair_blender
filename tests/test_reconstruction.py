@@ -209,7 +209,7 @@ def test_accuracy_retry_is_bounded_and_keeps_requested_voxel_size(monkeypatch, r
     assert valid(report['reconstruction_validation']) == retry_succeeds
 
 
-def test_accuracy_retry_cancels_native_work_at_deadline(monkeypatch):
+def test_accuracy_retry_enforces_deadline_between_whole_native_operations(monkeypatch):
     clock = [0.]
     calls = []
     damaged = creased_sphere()
@@ -219,8 +219,7 @@ def test_accuracy_retry_cancels_native_work_at_deadline(monkeypatch):
         calls.append(params.windingNumberBeta)
         if params.windingNumberBeta > 2:
             clock[0] = 181.
-            assert not params.callBack(.5)
-            raise RuntimeError('Operation canceled')
+            assert params.callBack(.5)  # never interrupt a native edit mid-operation
         return mm.Mesh(damaged)
 
     monkeypatch.setattr(mm, 'offsetMesh', reconstruct)

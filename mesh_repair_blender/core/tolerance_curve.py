@@ -222,6 +222,9 @@ def measure(mesh, mm, info, timer, *, whole_mesh_limit=500000):
         "error_scale": SURFACE_SEED_SCALE,
         "points": [],
     }
+    if core is not None:
+        from .work import limit
+        limit('curve:source_faces', n, whole_mesh_limit, 'spatial_sample', curve)
     # Reuse accumulated quadrics. Reinitializing them on each progressively
     # coarser surface would forget the original geometry and bias every later point.
     forms = mm.Vector_QuadraticForm3f_VertId()

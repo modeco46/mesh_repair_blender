@@ -8,9 +8,11 @@ import math
 
 import numpy as np
 
+from .work import capacity, limit as record_limit
+
 
 ANGLE = math.radians(.15)
-MAX_RIM = 128
+
 
 
 def _disks(mesh, creases, mm):
@@ -19,6 +21,7 @@ def _disks(mesh, creases, mm):
     limit = math.cos(ANGLE)
     seen = set()
     edges = [mm.EdgeId() for _ in range(3)]
+    budget = capacity(topo.numValidFaces())['sheet_faces']
     for crease in creases:
         edge = mm.EdgeId(crease)
         start = int(topo.left(edge))
@@ -27,7 +30,8 @@ def _disks(mesh, creases, mm):
         queue = [start]
         seen.add(start)
         for face in queue:
-            if len(seen) > 32768:
+            if len(seen) > budget:
+                record_limit('folds:disk', len(seen), budget, 'union')
                 return
             topo.getTriEdges(mm.FaceId(face), *edges)
             for e in edges:
@@ -37,7 +41,7 @@ def _disks(mesh, creases, mm):
                 if abs(mesh.dihedralAngleCos(e.undirected())) >= limit:
                     queue.append(other)
                     seen.add(other)
-        if 2 <= len(queue) <= MAX_RIM-2:
+        if len(queue) >= 2:
             yield queue
 
 
@@ -55,7 +59,11 @@ def _boundary(triangles, points):
     if not nxt or len(nxt) != len(edges) or set(nxt) != set(nxt.values()):
         return
     inner = set(triangles.ravel())-nxt.keys()
-    if len(inner) > 16 or len(edges)+2*len(inner) != len(triangles)+2:
+    cap = 16+math.isqrt(len(triangles))
+    if len(inner) > cap:
+        record_limit('folds:inner', len(inner), cap, 'union')
+        return
+    if len(edges)+2*len(inner) != len(triangles)+2:
         return
     x = min(nxt, key=lambda i: tuple(points[i]))
     loop = []
@@ -112,28 +120,31 @@ def unfold(mesh, mm, q, audit):
     from meshlib import mrmeshnumpy as mn
     creases = mesh.findCreaseEdges(math.pi-ANGLE)
     audit['crease_candidates'] = creases.count()
-    if not creases.any() or creases.count() > 8192:
+    size = mesh.topology.numValidFaces()
+    cap = capacity(size)['fold_edges']
+    if creases.count() > cap:
+        record_limit('folds:creases', creases.count(), cap, 'union')
+        return mesh
+    if not creases.any():
         return mesh
     if mesh.topology.faceSize() != mesh.topology.numValidFaces():
         return mesh
     vertices = mn.getNumpyVerts(mesh).astype(float, copy=False)
     faces = mn.getNumpyFaces(mesh.topology).copy()
     changes = []
-    budget = 4_000_000
+    budget = 4_000_000+min(16_000_000, 32*size)
     for ids in _disks(mesh, creases, mm):
         old = faces[ids]
         disk = _boundary(old, vertices)
         if disk is None:
             continue
         rim, inner = disk
-        if len(rim)**3 > budget:
-            continue
         p = vertices[rim]
         xyz = vertices[np.unique(old)] if inner else p
         local = xyz-xyz.mean(axis=0)
         axis = np.linalg.svd(local, full_matrices=False)[-1][-1]
         width = float(np.ptp(local @ axis))
-        if width > .025*q:
+        if width > .1*q:
             continue
         a, b, c = vertices[old].transpose(1, 0, 2)
         normals = np.cross(b-a, c-a)
@@ -141,8 +152,24 @@ def unfold(mesh, mm, q, audit):
         signed = abs(normals.sum(axis=0) @ axis)/2
         if not signed < area*.99:
             continue
-        budget -= len(rim)**3
-        tri, reduced = _minimum_area(p)
+        if len(rim)**3 > budget:
+            record_limit('folds:triangulation_work', len(rim)**3, budget, 'projected_triangulation')
+            import manifold3d
+            xy = np.delete(p, int(np.abs(axis).argmax()), axis=1)
+            reverse = np.dot(xy[:, 0], np.roll(xy[:, 1], -1)-np.roll(xy[:, 1], 1)) < 0
+            try:
+                tri = manifold3d.triangulate([xy[::-1].copy() if reverse else xy])
+            except (ValueError, RuntimeError):
+                continue
+            if len(tri) != len(rim)-2:
+                continue
+            if reverse:
+                tri = len(rim)-1-tri[:, ::-1]
+            a, b, c = p[tri].transpose(1, 0, 2)
+            reduced = np.linalg.norm(np.cross(b-a, c-a), axis=1).sum()/2
+        else:
+            budget -= len(rim)**3
+            tri, reduced = _minimum_area(p)
         if reduced >= area*.99:
             continue
         new = rim[tri]
@@ -197,13 +224,15 @@ def join_contacts(mesh, pairs, mm, q, audit):
     topo = mesh.topology
     labels, patches = {}, []
     edges = [mm.EdgeId() for _ in range(3)]
+    cap = capacity(topo.numValidFaces())['sheet_faces']
     for seed in np.unique(opposed).tolist():
         if seed in labels:
             continue
         labels[seed] = len(patches)
         region = [seed]
         for face in region:
-            if len(labels) > 32768:
+            if len(labels) > cap:
+                record_limit('folds:contacts', len(labels), cap, 'union')
                 return mesh
             topo.getTriEdges(mm.FaceId(face), *edges)
             for e in edges:
@@ -283,7 +312,9 @@ def finish(source, mesh, mm, q, report):
     vertices = mn.getNumpyVerts(trial)
     faces = mn.getNumpyFaces(trial.topology)
     changed = np.any(faces != mn.getNumpyFaces(mesh.topology), axis=1)
-    if changed.sum() > 32768:
+    cap = capacity(len(faces))['sheet_faces']
+    if changed.sum() > cap:
+        record_limit('folds:validation', changed.sum(), cap, 'unmodified_candidate')
         return None
     tri = vertices[faces[changed]]
     xyz = np.vstack((tri.mean(axis=1), ((tri+tri[:, [1, 2, 0]])*.5).reshape(-1, 3)))

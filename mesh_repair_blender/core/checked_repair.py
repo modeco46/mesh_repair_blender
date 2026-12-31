@@ -21,9 +21,14 @@ def try_surface(source, info, hint, settings, folder, tracker, deadline, on_vali
     from .tolerance_curve import current_metrics, priced_advice
     import numpy as np
 
+    from .work import limit
+    face_budget = MAX_TRIAL_FACES + min(50000, 32*int(info['triangles']**.5))
+    if info['triangles'] > face_budget:
+        limit('check:whole_faces', info['triangles'], face_budget, 'regional_trials', hint)
+        return hint
     if (hint['status'] != 'recommended' or not hint.get('curve', {}).get('complete')
             or not info['closed'] or not info['self_intersecting_faces'] or not info['topology_valid']
-            or info['triangles'] > MAX_TRIAL_FACES or settings.strict_tolerance or settings.request_voxel_fallback):
+            or settings.strict_tolerance or settings.request_voxel_fallback):
         return hint
     step = hint['surface_mm']
     cost = current_metrics(hint, step)
@@ -32,7 +37,7 @@ def try_surface(source, info, hint, settings, folder, tracker, deadline, on_vali
         return hint
     manifest, vertices, faces = (folder / name for name in FILES)
     for attempt in range(2):
-        if time.monotonic() + 1.0 >= deadline:
+        if time.monotonic() >= deadline:
             return dict(hint, stop_reason='time_budget')
         q = float(np.float32(step))  # Same value Blender will store in the FloatProperty.
         tracker.update(97 + attempt, 'Проверка ремонта при ' + f'{step:g}'.replace('.', ',') + ' мм')

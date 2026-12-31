@@ -178,11 +178,12 @@ def _fit(source, mesh, defects, mm, q, deadline, audit):
     raise ValueError('Не удалось устранить локальное отклонение без новых пересечений.')
 
 
-def verify_and_fit(source, result, info, mm, q, acceleration, tracker, deadline, audit):
+def verify_and_fit(source, result, info, mm, q, acceleration, tracker, deadline, audit, *, retain=False, local_grid=False):
     """Recheck every vertex, edge and face after a bounded local correction."""
     from .surface_recovery import check_surface
     result, info = remove_fins(result, info, mm, q, audit)
     original = result
+    best = None
     for attempt in range(3):
         surface = audit['surface'] = {}
         defects = []
@@ -190,6 +191,12 @@ def verify_and_fit(source, result, info, mm, q, acceleration, tracker, deadline,
             if 'local_fit' in audit:
                 audit['local_fit']['accepted'] = True
             return result, info
+        key = surface['max_mm'], surface['over_count']
+        audit.setdefault('fit_candidates', []).append(dict(attempt=attempt, max_mm=key[0], over_count=key[1]))
+        if best is None or key < best[0]:
+            best = key, result, info, surface
+        else:
+            break
         if not defects or attempt == 2:
             break
         tracker.update(61, 'Локальная правка отклонений')
@@ -210,7 +217,8 @@ def verify_and_fit(source, result, info, mm, q, acceleration, tracker, deadline,
         result, info = proposed, updated
         tracker.update(62, 'Повторная проверка всей поверхности')
     from .regions import improve
-    result, info = improve(source, result, info, mm, q, acceleration, deadline, audit)
-    if audit['surface']['accepted']:
+    _, result, info, audit['surface'] = best
+    result, info = improve(source, result, info, mm, q, acceleration, deadline, audit, grid_seconds=int(local_grid))
+    if audit['surface']['accepted'] or retain:
         return result, info
     raise ValueError('Отклонение поверхности на стыках превышает допуск.')

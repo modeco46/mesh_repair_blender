@@ -8,6 +8,8 @@ import time
 
 import numpy as np
 
+from .work import capacity, limit
+
 
 BLOCK = 500_000
 
@@ -79,7 +81,9 @@ def _proposals(mesh, hits, mm, q, audit, acceleration):
     from .surface_union import _contact_faces_preserved
 
     window = _region(mesh, hits, mm, 4)
-    if window.count() > 65536:
+    caps = capacity(mesh.topology.numValidFaces())
+    if window.count() > 2*caps['sheet_faces']:
+        limit('intersections:window', window.count(), 2*caps['sheet_faces'], 'support_plane')
         return
     if len(hits) <= 64:
         region = _region(mesh, hits, mm, 1)
@@ -97,7 +101,9 @@ def _proposals(mesh, hits, mm, q, audit, acceleration):
     # checking every incident face for a flip, including outside the patch.
     selected = mm.getIncidentVerts(mesh.topology, _region(mesh, hits, mm, 0))
     affected = mm.getIncidentFaces(mesh.topology, selected)
-    if affected.count() <= 4096:
+    if affected.count() > caps['exact_hits']:
+        limit('intersections:relaxation', affected.count(), caps['exact_hits'], 'cut_and_fill')
+    else:
         relax = mm.MeshRelaxParams()
         relax.region, relax.iterations, relax.force = selected, 1, .1
         relax.limitNearInitial = True
@@ -116,7 +122,8 @@ def _proposals(mesh, hits, mm, q, audit, acceleration):
     for _ in range(3):
         params = mm.DecimateSettings()
         params.region = _region(trial, hits, mm, 1)
-        if params.region.count() > 4096:
+        if params.region.count() > caps['exact_hits']:
+            limit('intersections:region', params.region.count(), caps['exact_hits'], 'next_proposal')
             return
         params.packMesh = False
         params.maxError, params.tinyEdgeLength = .15*q, .25*q
@@ -159,7 +166,11 @@ def validate(source, mesh, info, mm, settings, report, *, capture=None):
         audit.update(accepted=True, pairs=0)
         return mesh, info
     audit.update(accepted=False, pairs=audit['initial']['pairs'])
-    if len(hits) > 4096 or settings.strict_tolerance or settings.preserve_cavities:
+    cap = capacity(mesh.topology.numValidFaces())['exact_hits']
+    if len(hits) > cap:
+        limit('intersections:hits', len(hits), cap, 'previous_checked_candidate', report)
+        return None, None
+    if settings.strict_tolerance or settings.preserve_cavities:
         return None, None
     q = settings.quality_mm
     for method, trial, proof in _repairs(mesh, hits, mm, q, audit, report['acceleration']):
@@ -173,7 +184,7 @@ def validate(source, mesh, info, mm, settings, report, *, capture=None):
                 continue
             contacts = audit['contacts'] = {}
             try:
-                trial = _separate(trial, mm, settings, time.monotonic()+12., contacts)
+                trial = _separate(trial, mm, settings, float('inf'), contacts)
             except (ValueError, RuntimeError, TimeoutError) as exc:
                 contacts['reason'] = str(exc)
                 continue

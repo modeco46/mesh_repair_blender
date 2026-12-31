@@ -1,7 +1,5 @@
 """Deterministic broad phase for independent, closed groups of solids."""
-from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
-import time
 
 import numpy as np
 
@@ -100,7 +98,7 @@ def isolated(mesh, labels, blocks, mm, settings, folder, deadline, audit):
                 part = mn.meshFromFacesVerts(remap.reshape(-1, 3).astype(np.int32), v[vertices])
                 info = diagnostics(part, mm)
                 if not valid(info):
-                    part, _ = repair_assembly(part, info, mm, replace(settings, union_max_seconds=deadline-time.monotonic()),
+                    part, _ = repair_assembly(part, info, mm, settings,
                                               Progress(lambda _: None), detail, lambda _: None, folder)
                     sub = detail['surface_union']
                     operands.extend(sub.get('operands', []))
@@ -112,7 +110,7 @@ def isolated(mesh, labels, blocks, mm, settings, folder, deadline, audit):
                 joined.addMesh(part)
             return joined, dict(method='verified_seams' if has_seams else 'isolated',
                                 size=len(singletons), operands=operands)
-        result, _ = repair_assembly(local, checked, mm, replace(settings, union_max_seconds=deadline-time.monotonic()),
+        result, _ = repair_assembly(local, checked, mm, settings,
                                     Progress(lambda _: None), detail, lambda _: None, folder, _group=True)
         return result, detail.get('surface_union', {})
 

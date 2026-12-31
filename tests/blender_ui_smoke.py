@@ -64,13 +64,13 @@ def check_crossed_tube(addon, context, operator):
             assert not job["directory"].exists() and not source.hide_get()
             hint = report["tolerance_advice"]
             assert hint["surface_trial"]["status"] == "verified", hint
-            assert abs(settings.quality_mm - hint["surface_mm"]) < 1e-7 and settings.quality_mm < .02
+            assert abs(settings.quality_mm-.02) < 1e-7 and hint["use_on_repair"] < .02
             events = []
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
             assert "Проверен ремонт" in [kw.get("text") for op, _, kw in events if op == "label"]
         else:
             assert report["reused_checked_surface"] and "voxel_passes" not in report
-            assert report["source_deviation"]["max_deviation_mm"] <= settings.quality_mm
+            assert report["source_deviation"]["max_deviation_mm"] <= hint["use_on_repair"] == report["settings"]["quality_mm"]
             assert report["after"]["self_intersecting_faces"] == report["after"]["boundary_loops"] == 0
             assert source.hide_get() and len(runtime.result_object.data.polygons) == report["after"]["triangles"]
             print("CHECKED_REPAIR_OK", settings.quality_mm, report["after"]["triangles"])
@@ -97,7 +97,10 @@ def check_review(addon, context, operator, *, unknown=False):
     events = []
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
     assert any(kw.get("text") == "Принять вариант" for _, _, kw in events)
-    assert bpy.ops.mesh_repair.retry_import() == {"FINISHED"}
+    assert not bpy.ops.mesh_repair.add_to_scene.poll()
+    assert bpy.ops.mesh_repair.export_stl(filepath=str(job["directory"]/"candidate.stl")) == {"FINISHED"}
+    assert addon._pending_result() and len(bpy.data.objects) == objects
+    assert bpy.ops.mesh_repair.accept_result() == {"FINISHED"}
     assert runtime.result_object is not None and not original.hide_get()
     assert json.loads(bpy.data.texts[runtime.report_text].as_string())["confirmed_by_user"]
     if unknown:
@@ -141,11 +144,11 @@ def check_result_recovery(addon, context, operator):
     events = []
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
     actions = [args[0] for name, args, _ in events if name == "operator"]
-    assert "mesh_repair.retry_import" in actions and "mesh_repair.save_result" in actions
+    assert "mesh_repair.add_to_scene" in actions and "mesh_repair.export_stl" in actions
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)/"result.stl"
         src.select_set(False)
-        assert bpy.ops.mesh_repair.save_result(filepath=str(path)) == {"FINISHED"}
+        assert bpy.ops.mesh_repair.export_stl(filepath=str(path)) == {"FINISHED"}
         assert path.stat().st_size == 84 + 50*12
         assert bpy.ops.wm.stl_import(filepath=str(path)) == {"FINISHED"}
         obj = context.active_object
@@ -161,14 +164,14 @@ def check_result_recovery(addon, context, operator):
     layer.active_layer_collection = layer.layer_collection.children[blocked.name]
     src.select_set(True)
     with patch.object(addon.subprocess, "Popen", side_effect=AssertionError("unexpected recalculation")):
-        assert bpy.ops.mesh_repair.retry_import() == {"FINISHED"}
+        assert bpy.ops.mesh_repair.add_to_scene() == {"FINISHED"}
     layer.update()
     result = runtime.result_object
     assert result and result.select_get() and result.visible_get() and result == context.active_object
     assert src.hide_get() and not addon._pending_result() and runtime.stage == "Готово"
     assert len(result.data.polygons) == 12 and result.name not in blocked.objects
     assert json.loads(bpy.data.texts[runtime.report_text].as_string())["status"] == "repaired"
-    assert not bpy.ops.mesh_repair.retry_import.poll()
+    assert not bpy.ops.mesh_repair.add_to_scene.poll()
     bpy.data.collections.remove(blocked)
     print("CHECKED_RESULT_RECOVERY_OK")
 
@@ -185,7 +188,21 @@ def main():
     bpy.context.scene.unit_settings.scale_length = .001
     bpy.ops.mesh.primitive_cube_add(size=2)
     source = bpy.context.active_object
-    bpy.context.scene.mesh_repair_settings.disable_cuda = True
+    settings = bpy.context.scene.mesh_repair_settings
+    settings.purpose = "detail"
+    assert settings.voxel_mode == "off" and settings.simplify_factor == .5
+    assert not addon._settings_dict(settings, request_voxels=True)["request_voxel_fallback"]
+    settings.purpose = "relief"
+    assert settings.voxel_mode == "manual" and settings.simplify_factor == .75
+    settings.purpose = "print"
+    assert settings.simplify_factor == 1.
+    source.data.materials.append(bpy.data.materials.new("Copper"))
+    source.data.materials.append(bpy.data.materials.new("Silver"))
+    source.data.polygons[0].material_index = 1
+    source.data.uv_layers.active.data[0].uv = (.161, .253)
+    source.data.color_attributes.new(name="Tint", type="FLOAT_COLOR", domain="POINT").data[0].color = (.1,.2,.3,1.)
+    source.scale.x = -1.
+    bpy.context.view_layer.update()
     context = ContextProxy()
     operator = SimpleNamespace(report=lambda *args: print(args))
     for operation in ("check", "repair", "heatmap"):
@@ -202,18 +219,19 @@ def main():
             settings = context.scene.mesh_repair_settings
             hint = addon._current_advice(context)
             assert hint and hint["surface_mm"] == .04, hint
-            assert abs(settings.quality_mm-.04) < 1e-7 and hint["applied_on_check"]
+            assert abs(settings.quality_mm-.02) < 1e-7 and abs(hint["use_on_repair"]-.04) < 1e-7
             events = []
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
             assert not any(name == "operator" and args[0] == "mesh_repair.apply_tolerance" for name, args, _ in events)
             labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
-            assert {"Грани после QEM", "Порог 90 %"} <= set(labels)
-            assert not settings.offer_voxels and "Воксели / QEM" not in labels
-            assert not addon._settings_dict(settings, request_voxels=True)["request_voxel_fallback"]
-            initial = addon.current_metrics(hint, settings.quality_mm)
+            assert not {"Грани после QEM", "Порог 90 %", "Воксели / QEM"}.intersection(labels)
+            assert settings.voxel_mode == "manual"
+            assert addon._settings_dict(settings, request_voxels=True)["request_voxel_fallback"]
+            from mesh_repair_blender.core.tolerance_curve import current_metrics
+            initial = current_metrics(hint, settings.quality_mm)
             settings.quality_mm = .001
-            assert addon._current_advice(context) is hint
-            updated = addon.current_metrics(hint, settings.quality_mm)
+            assert addon._current_advice(context) is None
+            updated = current_metrics(hint, settings.quality_mm)
             assert updated["below_useful_range"] and updated["voxel_ratio"] > initial["voxel_ratio"]
             settings.quality_mm = .02
             assert abs(settings.production_resolution_mm - .01) < 1e-7
@@ -236,14 +254,14 @@ def main():
             settings.simplify_curved = True
             # Stale voxel ETA must require a fresh repair preflight after applying a new value.
             runtime.voxel_retry_available = True
-            assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"} and not runtime.voxel_retry_available
+            assert not bpy.ops.mesh_repair.apply_tolerance.poll()  # A price estimate is not a repair.
             settings.quality_mm = .02
             hint.update(preflight_faces=3_400_000_000, tested_surface_mm=.024)
             runtime.voxel_retry_available = True
             events.clear()
             addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
             labels = [kw.get("text", "") for op, args, kw in events if op == "label"]
-            assert "≈ 3,40 млрд" in labels and "0,024 мм" in labels
+            assert "≈ 3,40 млрд" not in labels and "0,024 мм" in labels
             assert abs(settings.quality_mm-.02) < 1e-7
             assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"} and not runtime.voxel_retry_available
             assert abs(settings.quality_mm-.024) < 1e-7 and not runtime.busy
@@ -264,8 +282,13 @@ def main():
             assert abs(settings.quality_mm-.03) < 1e-7
         elif operation == "repair":
             report = json.loads(bpy.data.texts[runtime.report_text].as_string())
-            assert report["tolerance_advice"]["origin"] == "check"
-            assert abs(report["tolerance_advice"]["current"]["quality_mm"] - .03) < 1e-6
+            assert abs(report["settings"]["quality_mm"] - .03) < 1e-6
+            assert not report.get("reused_checked_surface")
+            assert report["attribute_transfer"]["exact"] + report["attribute_transfer"]["projected"] == 12
+            assert len(runtime.result_object.material_slots) == 2
+            assert sum(p.material_index for p in runtime.result_object.data.polygons) == 2
+            assert "Tint" in runtime.result_object.data.color_attributes
+            assert any(abs(d.uv.x-.161) < 1e-5 for d in runtime.result_object.data.uv_layers.active.data)
     result = runtime.result_object
     assert result != source and source.hide_get()
     assert not any(face.use_smooth for face in result.data.polygons)
@@ -274,7 +297,7 @@ def main():
     events = []
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
     properties = [args[1] for name, args, _ in events if name == "prop"]
-    assert properties == ["quality_mm", "show_advanced"], properties
+    assert properties == ["purpose", "quality_mm", "simplify_curved", "simplify_factor", "show_advanced"], properties
     operators = [args[0] for name, args, _ in events if name == "operator"]
     assert operators[0] == "mesh_repair.check_selected"
     assert "mesh_repair.save_report" not in operators
@@ -284,11 +307,12 @@ def main():
     addon.MESHREPAIR_PT_panel.draw(SimpleNamespace(layout=Layout(events)), context)
     operators = [args[0] for name, args, _ in events if name == "operator"]
     assert operators[-1] == "mesh_repair.save_report"
-    assert "production_resolution_mm" in [args[1] for name, args, _ in events if name == "prop"]
-    assert "extend_relief_base" in [args[1] for name, args, _ in events if name == "prop"]
+    props = {args[1] for name, args, _ in events if name == "prop"}
+    assert not props.intersection({"disable_cuda", "strict_tolerance", "local_voxel_patch", "offer_voxels"})
+    assert {"preserve_cavities", "restore_sharp_edges", "remove_small_shells", "voxel_mode", "temp_directory"} <= props
     assert "preserve_cavities" in [args[1] for name, args, _ in events if name == "prop"]
     assert not addon._settings_dict(context.scene.mesh_repair_settings)["preserve_cavities"]
-    assert "offer_voxels" in [args[1] for name, args, _ in events if name == "prop"]
+    assert not bpy.ops.mesh_repair.accept_result.poll()
     # Refuse a stale snapshot after manual geometry edits.
     result.data.vertices[0].co.x += 1
     try:
@@ -327,7 +351,7 @@ def main():
         assert modal.modal(context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
         assert runtime.stage == "Ошибка" and runtime.report_text != old_report
         failure = json.loads(bpy.data.texts[runtime.report_text].as_string())
-        assert not bpy.ops.mesh_repair.save_result.poll() and not bpy.ops.mesh_repair.retry_import.poll()
+        assert not bpy.ops.mesh_repair.export_stl.poll() and not bpy.ops.mesh_repair.add_to_scene.poll()
         assert failure["status"] == "error" and failure["settings"]["quality_mm"] > 0
         assert not job["directory"].exists()  # Report survives temporary-directory cleanup.
         if missing_result:

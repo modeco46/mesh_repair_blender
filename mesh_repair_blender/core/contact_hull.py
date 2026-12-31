@@ -7,7 +7,6 @@ in double precision, then validate the actual float32 solid.
 """
 from pathlib import Path
 import tempfile
-import time
 
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -269,7 +268,7 @@ def _separate(mesh, mm, settings, deadline, audit):
         # Several independent contacts can all need one neighbouring
         # float. Bound the extra work on large sets instead of rejecting
         # every site just because the total exceeds the small-set limit.
-        stop = min(deadline, time.monotonic()+3.) if remaining.count() > 64 else deadline
+        stop = deadline
         candidate = _separate_local_fans(candidate, remaining, mm, settings.quality_mm, stop)
     if candidate is None or not _contact_faces_preserved(mesh, candidate, affected, mm):
         raise ValueError('Не удалось развести стенки с сохранением ориентации.')

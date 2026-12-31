@@ -53,8 +53,12 @@ class Settings:
     # Older standalone callers explicitly requested the face-count filter.
     # Blender enables the physical size bound by default.
     limit_shell_size: bool = False
+    purpose: str = 'print'
+    simplify_factor: float = 1.
 
     def validate(self):
+        if self.purpose not in ('print', 'detail', 'relief') or not .25 <= self.simplify_factor <= 1.:
+            raise ValueError('Проверьте назначение и степень упрощения.')
         if self.request_plane and (self.strict_tolerance or self.request_voxel_fallback):
             raise ValueError('Закрытие плоскостью несовместимо со строгой проверкой и воксельным ремонтом.')
         if self.voxel_policy not in ('auto', 'off', 'manual'):
@@ -197,7 +201,7 @@ def same_closed_surface_topology(before, after):
 def union_small(mesh, mm, tracker, deadline=None):
     """Small component sets only; larger sets go to sparse reconstruction, never fail by count.
 
-    deadline is an optional time.monotonic() limit; the native boolean is cancelled through its callback."""
+    Explicit deadlines are checked between complete Boolean operations."""
     regions = mm.MeshComponents.getAllComponents(mm.MeshPart(mesh))
     result = None
     for index, region in enumerate(regions):
@@ -223,8 +227,7 @@ def union_small(mesh, mm, tracker, deadline=None):
             params = mm.BooleanParameters()
             progress_callback = tracker.callback(20 + 20 * index / len(regions),
                                                  20 + 20 * (index + 1) / len(regions), "Объединение поверхностей")
-            params.cb = progress_callback if deadline is None else \
-                (lambda value, cb=progress_callback: bool(cb(value)) and time.monotonic() < deadline)
+            params.cb = progress_callback
             operation = mm.boolean(result, part, mm.BooleanOperation.Union, params)
             if not operation.valid():
                 raise RuntimeError(operation.errorString)
@@ -276,9 +279,9 @@ def union_between_shells(mesh, info, mm, settings, tracker, report, emit, contac
     emit(f"Пересечения только между оболочками ({between:,} пар, оболочек {info['components']}): булево объединение без вокселей.")
     started = time.monotonic()
     try:
-        repaired = union_small(mesh, mm, tracker, deadline=started + settings.union_max_seconds)
-        if time.monotonic()-started >= settings.union_max_seconds:
-            raise RuntimeError('Превышен лимит времени объединения оболочек.')
+        if settings.union_max_seconds <= 0:
+            raise RuntimeError('Объединение отключено.')
+        repaired = union_small(mesh, mm, tracker)
         after = diagnostics(repaired, mm)
     except (RuntimeError, MemoryError) as exc:
         item.update(reason='union_failed', error=str(exc), elapsed_seconds=time.monotonic()-started)
@@ -381,12 +384,11 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
     params = mm.OffsetParameters()
     params.voxelSize, params.signDetectionMode = q, mm.SignDetectionMode.OpenVDB
     update = tracker.callback(42, 62, 'Воксельный ремеш OpenVDB')
-    deadline = time.monotonic()+CLOSED_VDB_TRIAL_SECONDS
-    params.callBack = lambda percent: time.monotonic() < deadline and update(percent)
+    params.callBack = update
     closing = .35*q
     item = {'backend': 'openvdb_closed_level_set', 'compute_device': 'cpu_native_parallel', 'closing_offset_mm': closing,
             'probe': False, 'timing': False, 'sharpening': False, 'voxel_size_mm': q, 'accepted': False,
-            'construction_budget_seconds': CLOSED_VDB_TRIAL_SECONDS}
+            'budget_cells': settings.voxel_max_cells}
     report['voxel_passes'].append(item)
     tracker.checkpoint({'voxel_pass': dict(item)})
     started = time.monotonic()
@@ -435,7 +437,7 @@ def try_closed_level_set(mesh, mm, settings, tracker, report, emit, translation)
                                         probe_skipped='closed_level_set')
         return candidate
     except (RuntimeError, MemoryError) as exc:
-        item.update(reason='level_set_time_budget' if time.monotonic() >= deadline else 'level_set_failed',
+        item.update(reason='level_set_failed',
                     detail=str(exc))
         return None
     finally:
@@ -611,8 +613,7 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
         params.memoryEfficient = True
         params.closeHolesInHoleWindingNumber = not narrow_band
         callback = tracker.callback(start, end, stage+(' (по слоям)' if streaming else ''))
-        params.callBack = callback if deadline is None else \
-            (lambda value: bool(callback(value)) and time.monotonic() < deadline)
+        params.callBack = callback
         if sharpen:
             params.mode = mm.GeneralOffsetParametersMode.Sharpening
         operation = mm.generalOffsetMesh if sharpen else mm.mcOffsetMesh if streaming else mm.offsetMesh
@@ -1071,6 +1072,8 @@ def sparse_repair(mesh, mm, settings, tracker, report, emit, translation=None):
             try:
                 result, check = full_result(False, winding_beta=4.0,
                                             deadline=started+settings.accurate_winding_max_seconds)
+                if time.monotonic()-started >= settings.accurate_winding_max_seconds:
+                    raise TimeoutError('Уточнение winding остановлено по лимиту времени после расчёта поля.')
                 retry.update(after=check, accepted=valid(check))
             except TimeoutError:
                 retry['reason'] = 'winding_retry_time_limit'
@@ -1690,7 +1693,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                             hotspots.extend(extra)
                         hotspots.extend(outliers)
                         trial.update(points=len(hotspots), cause=last['reason'])
-                        if hotspots and time.monotonic() + last['elapsed_seconds'] < stop:
+                        if hotspots:
                             # A displacement near a repaired Boolean seam can
                             # originate on either of two close surface fans.
                             # Lock both even when the first miss was distance only.
@@ -1704,7 +1707,7 @@ def simplify_attempts(exported, tmp, mm, settings, tracker, report, emit, workdi
                             if (candidate is None and item.get('reason') == 'self_intersections'
                                     and failed_patch and 0 < failed_patch[1].count() <= 64
                                     and (failed_patch[1].count() < hits.count() or (seam and not hits.any()))
-                                    and time.monotonic() + item['elapsed_seconds'] < stop):
+                                    ):
                                 more = rd.collision_hotspots(*failed_patch)
                                 added = sorted(set(more)-set(map(tuple, hotspots)))
                                 if added:
@@ -1942,8 +1945,10 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
     report = {}
     started = time.monotonic()
     try:
-        report = _run(source, settings, emit, progress, folder, report, array_output=array_output,
-                      checkpoint=checkpoint, checked_advice=checked_advice, surface_only=surface_only)
+        from .work import collecting
+        with collecting(report):
+            report = _run(source, settings, emit, progress, folder, report, array_output=array_output,
+                          checkpoint=checkpoint, checked_advice=checked_advice, surface_only=surface_only)
         job_audit.finish(report, settings)
         # audit.finish already accounts for fragments that collapsed during
         # welding. Their presence cannot excuse an unrelated exterior loss.
@@ -1952,6 +1957,11 @@ def run(source, destination=None, settings=Settings(), emit=lambda message: None
                 and not settings.request_voxel_fallback and not report.get('voxel_passes')
                 and not settings.request_plane):
             report['requires_confirmation'] = True
+        if report.get('artifacts'):
+            rows = report.setdefault('candidates', [])
+            if not any(r['selected'] for r in rows):
+                rows.append(dict(stage=report['algorithm'], triangles=report['after']['triangles'],
+                                 level=verdict.get('level'), max_mm=verdict.get('max_mm'), selected=True))
         if target:
             _publish_cli(report, target)
         return clean_json(report)
@@ -2104,7 +2114,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     started = time.monotonic()
     if report is None:
         report = {}
-    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.1.3',
+    report.update({'version': '1.0.0', 'engine_revision': 'blender-2.2.0',
               'settings': asdict(settings), 'source': str(source),
               'units': 'mm', 'tolerance_certified': False, 'warnings': [], 'steps': [],
               'compute_device': 'cpu_native_parallel', 'acceleration': capabilities(settings.disable_cuda)})
@@ -2127,6 +2137,8 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         raise ValueError('Файл не содержит пригодных треугольников.')
     mesh.pack()
     job_audit.begin(report, mesh, settings)
+    from .work import active, capacity
+    report['work_budget'] = capacity(mesh.topology.numValidFaces())
     if is_flat_input(mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)):
         report['failure_reason'] = 'planar_input_without_thickness'
         raise ValueError('Все грани лежат в одной плоскости. Для объёмного ремонта нужна толщина. '
@@ -2224,6 +2236,16 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             reuse_source = False
             mesh = prepared
             emit(f"Устранены наложения на плоских участках. Перестроено граней {report['folds']['faces']}.")
+    if (not protected and not settings.preserve_cavities and not settings.request_voxel_fallback
+            and not shared_sheets and not mesh.topology.isClosed() and orientation.get('components_after', 0) > 1):
+        from .layers import supported_skins
+        layer = report['sheet_recovery'] = {'accepted': False}
+        try:
+            stripped = supported_skins(mesh, mm, settings.quality_mm, layer)
+            if stripped is not mesh:
+                mesh, reuse_source = stripped, False
+        except (ValueError, RuntimeError, MemoryError) as exc:
+            layer['reason'] = str(exc)
     info = ({key: before[key] for key in ('vertices', 'triangles', 'closed', 'topology_valid',
                                         'boundary_loops', 'components', 'signed_volume_mm3')}
             if reuse_source else topology_info(mesh, mm))
@@ -2241,6 +2263,10 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
             and (backing.get('adaptive_join') or backing.get('rim_repair'))):
         measured = measure_exterior(reference, relief[1], mm, settings.quality_mm, report, 'before_reduction')
         if measured is None:
+            if active() and valid(relief[2]):
+                a = report['adaptive_repair']['before_reduction']
+                active().offer(relief[1], relief[2], 'relief', dict(max_mm=a.get('max_deviation_mm'),
+                               level='OVER'), mm, why='source_exterior_tolerance')
             report['relief_backing'].update(accepted=False, reason='source_exterior_tolerance')
             report.pop('surface_union', None)
             relief = None
@@ -2435,16 +2461,27 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         tracker.checkpoint({'surface_recovery': clean_json(report['surface_recovery'])})
         if repaired is not None and dense_input:
             report['dense_routing'].update(needs_voxels=False, surface_route=report['algorithm'])
-    if (repaired is None and 'review' in union_references and not surface_only and array_output is not None
-            and info['closed'] and not unsafe_join and not protected and backing_reference is None):
-        final, after, review = union_references.pop('review')
+    ledger = active()
+    reviewable = (repaired is None and not surface_only and array_output is not None and not unsafe_join
+                  and settings.voxel_policy != 'auto'
+                  and not protected and not settings.preserve_cavities and not settings.request_voxel_fallback)
+    previous = union_references.pop('review', None)
+    if reviewable and ledger and previous and info['closed'] and backing_reference is None:
+        candidate, stats, evidence = previous
+        ledger.offer(candidate, stats, 'union', evidence, mm, why='surface_distance')
+    best = ledger.best() if reviewable and ledger else None
+    if best:
+        final, after, review = best
         report.update(algorithm='surface_candidate', requires_confirmation=True, review=review,
                       after=after, voxel_passes=[])
-        report['warnings'].append(f"Вариант для просмотра. Измерено {review['max_mm']:.6g} мм, "
-                                  f"задано {settings.quality_mm:g} мм. Требуется подтверждение.")
+        message = ('Измерение неполное.' if review['max_mm'] is None
+                   else f"Измерено {review['max_mm']:.6g} мм при допуске {settings.quality_mm:g} мм.")
+        report['warnings'].append('Вариант для просмотра. '+message+' Требуется подтверждение.')
         return _deliver(reference, final, mm, settings, tracker, report, emit, folder, started,
                         array_output, [], None)
-    union_references.pop("review", None)
+    if ledger and (surface_only or not array_output or unsafe_join or settings.preserve_cavities or
+                   protected or settings.request_voxel_fallback):
+        ledger.saved.clear()
     if repaired is None:
         if not info['closed'] and hole_report['holes_after']:
             report['warnings'].append(f"После закрытия контуров осталось отверстий: {info['boundary_loops']}.")
@@ -2565,8 +2602,9 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
         report['after'] = after
     emit(f"После ремонта: {info['triangles']:,} → {after['triangles']:,} треугольников.")
     final = repaired
+    reduction_settings = replace(settings, quality_mm=settings.quality_mm*settings.simplify_factor)
     if settings.collapse_coplanar or settings.simplify_curved:
-        final = simplify_attempts(repaired, None, mm, settings, tracker, report, emit, folder, shape_reference)
+        final = simplify_attempts(repaired, None, mm, reduction_settings, tracker, report, emit, folder, shape_reference)
         if guarded is None and report.get('simplification', {}).get('search_stop') == 'accepted_protected_surface':
             measured = measure_exterior(reference, repaired, mm, settings.quality_mm, report, 'before_reduction')
             if measured is None:
@@ -2589,7 +2627,7 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
                                    'before': final.topology.numValidFaces(), 'elapsed_seconds': 0.}
     if settings.collapse_coplanar and not skip_planar:
         before_planar, before_planar_info = final, report['after']
-        final = finish_planar_faces(repaired, final, mm, settings, tracker, report, emit, shape_reference)
+        final = finish_planar_faces(repaired, final, mm, reduction_settings, tracker, report, emit, shape_reference)
         if final is not before_planar and array_output is None:
             fallbacks.append((before_planar, before_planar_info, 'planar_finish'))
     if final is not repaired and report.get('relief_backing', {}).get('accepted'):
@@ -2753,6 +2791,17 @@ def _deliver(reference, final, mm, settings, tracker, report, emit, folder, star
             _revert_adaptive_reduction(report, checked_info, 'coplanar_intersections')
             report.get('surface_union', {}).pop('after_reduction', None)
             fallbacks.clear()
+    if checked is None and array_output is not None and not settings.preserve_cavities:
+        from .work import active
+        alternate = active().best() if active() else None
+        if alternate:
+            checked, checked_info, review = alternate
+            report.update(algorithm='surface_candidate', requires_confirmation=True, review=review)
+            report['output_intersections'].update(accepted=True, pairs=0, restored=True, source='ledger')
+            report['warnings'].append('После контроля пересечений выбран другой замкнутый вариант.')
+            fallbacks.clear()
+            captured.clear()
+            _revert_adaptive_reduction(report, checked_info, 'coplanar_intersections')
     if checked is None:
         report['after'] = dict(report['after'], self_intersecting_faces=report['output_intersections']['initial']['faces'])
         count = report['output_intersections']['pairs']

@@ -1,4 +1,4 @@
-"""Bounded, read-only repair trials around intra-shell intersections."""
+"""Bounded, read-only repair trials around folds, intersections, assembly seams and open rims."""
 import math
 import time
 import numpy as np
@@ -15,8 +15,7 @@ def clusters(mesh, mm, hits, limit=32):
     indices = np.flatnonzero(mn.getNumpyBitSet(hits))
     f = mn.getNumpyFaces(mesh.topology)[indices]
     v = mn.getNumpyVerts(mesh)
-    labels, _ = mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))
-    pairs = mm.findSelfCollidingTriangles(mm.MeshPart(mesh, hits), regionMap=labels)
+    pairs = mm.findSelfCollidingTriangles(mm.MeshPart(mesh, hits))
     if not len(pairs):
         return [], 0
     a = np.fromiter((int(p.aFace) for p in pairs), np.int64, len(pairs))
@@ -79,12 +78,22 @@ def _probe(patch, mm, deadline):
             if best <= PROBE_MM[0]:
                 break
             q = next((step for step in PROBE_MM if step*2 >= decision.max_mm), None)
-            if q is None or not decision.regions:
+            if not decision.regions:
                 continue
-            for op in ('OP-6', 'OP-7'):
+            for op in (('OP-6', 'OP-7', 'OP-10') if q else ('OP-7', 'OP-10')):
+                h = q or PROBE_MM[-1]
                 try:
-                    edit = (_split(trial, decision.regions, mm, q, {}) if op == 'OP-6' else
-                            _remesh(trial, patch, decision.regions, mm, q, {}, deadline))
+                    if op == 'OP-10':
+                        from .layers import peel
+                        from .regions import _face
+                        region = mm.FaceBitSet()
+                        for hit in decision.regions:
+                            region.autoResizeSet(mm.FaceId(_face(hit)))
+                        edit = peel(trial, region, mm, h, {})
+                    elif op == 'OP-7':
+                        edit = _remesh(trial, patch, decision.regions, mm, h, {}, deadline)
+                    else:
+                        edit = _split(trial, decision.regions, mm, h, {})
                     evaluate(edit, op)
                     if best <= PROBE_MM[0]:
                         break
@@ -95,40 +104,167 @@ def _probe(patch, mm, deadline):
     return dict(required_mm=best if math.isfinite(best) else None, op=operation)
 
 
-def survey(mesh, mm, hits, deadline):
+def _closed_trial(patch, mm, kind, deadline, q):
+    """Do not infer the Boolean of two whole objects from two open crops."""
+    from .engine import valid, diagnostics
+    from .measure import measure
+    from .folds import unfold
+    from .intersections import check
+    from .transfer import indexable
+    if kind == 'seam':
+        bodies = [patch.cloneRegion(part) for part in mm.MeshComponents.getAllComponents(mm.MeshPart(patch))]
+        if any(not b.topology.isClosed() or b.volume() <= 0 for b in bodies):
+            raise ValueError('open_operand')
+        params = mm.UniteManyMeshesParams()
+        params.mergeOnFail = params.forceCut = params.useRandomShifts = False
+        trial = mm.uniteManyMeshes(mm.std_vector_Mesh_const_ptr(bodies), params)
+        op = 'OP-8'
+    else:
+        trial = unfold(patch, mm, q, {})
+        op = 'fold'
+        if trial is patch:
+            raise ValueError('fold_not_resolved')
+    if not valid(diagnostics(trial, mm)) or not indexable(trial, mm) or len(check(trial, {})):
+        raise ValueError('topology')
+    result = measure(patch, trial, mm, PROBE_MM[0], {'cuda_disabled': True}, {}, deadline, refine=False)
+    return dict(required_mm=result.max_mm, op=op)
+
+
+def _test_rim(mesh, loop, mm, budget):
+    """Test a cap inside a two-ring crop. Only the original hole can disappear."""
+    from .transfer import indexable
+    from .intersections import check
+    region = mm.FaceBitSet()
+    for e in loop:
+        region.autoResizeSet(mesh.topology.right(e))
+    mm.expand(mesh.topology, region, 2)
+    if region.count() > budget:
+        raise ValueError('rim_work_budget')
+    crop = mesh.cloneRegion(region)
+    crop.pack()
+    wanted = (tuple(mesh.orgPnt(loop[0])), tuple(mesh.destPnt(loop[0])))
+    edges = [e for e in crop.topology.findLeftBdEdges() if (tuple(crop.orgPnt(e)), tuple(crop.destPnt(e))) == wanted]
+    if len(edges) != 1:
+        raise ValueError('ambiguous_rim')
+    remove = {(tuple(mesh.orgPnt(e)), tuple(mesh.destPnt(e))) for e in loop}
+    expected = [p for p in _rim(crop) if p not in remove]
+    params = mm.FillHoleParams()
+    params.metric = mm.getUniversalMetric(crop)
+    count = crop.topology.numValidFaces()
+    mm.fillHole(crop, edges[0], params)
+    if (crop.topology.numValidFaces() != count+len(loop)-2 or _rim(crop) != expected
+            or not crop.topology.checkValidity() or not indexable(crop, mm) or len(check(crop, {}))):
+        raise ValueError('cap_not_verified')
+    # A pure insertion preserves every original triangle; the missing
+    # surface itself has no reference and is never reported as a proof.
+    return dict(required_mm=0., op='fixed_rim', faces=count, added=len(loop)-2)
+
+
+def survey(mesh, mm, hits, deadline, *, q=.02):
+    from .folds import ANGLE
+    from .work import capacity, limit
+    from .compute import component_ids
+    from meshlib import mrmeshnumpy as mn
     started = time.monotonic()
-    result = dict(samples=[], trials=[], faces=0, complete=False)
-    if hits is None or not hits.any() or hits.count() > 50000 or started >= deadline:
-        result['reason'] = 'no_local_budget'
-        return result
-    groups, count = clusters(mesh, mm, hits)
-    result.update(clusters=count, selected=len(groups))
+    result = dict(samples=[], trials=[], faces=0, complete=False, limits_hit=[])
+    n = mesh.topology.numValidFaces()
+    caps = capacity(n)
+    budget, slots = caps['probe_faces'], caps['clusters']
+    cap = caps['sheet_faces']*2
+    groups, count = [], 0
+    if hits is not None and hits.any():
+        if hits.count() > cap:
+            limit('probe:hits', hits.count(), cap, 'sample_rims', result)
+        else:
+            groups, count = clusters(mesh, mm, hits, slots)
+            if len(groups) < count:
+                limit('probe:clusters', count, slots, 'representative_sample', result)
+    rims = mesh.topology.findHoleRepresentiveEdges()
+    folds = mesh.findCreaseEdges(math.pi-ANGLE).count()
+    labels = None
+    if groups and mm.MeshComponents.getNumComponents(mm.MeshPart(mesh)) > 1:
+        labels = component_ids(mm.MeshComponents.getAllComponentsMap(mm.MeshPart(mesh))[0])
+    tasks = []
+    if folds:
+        tasks.append(('fold', None))
     for group in groups:
-        if time.monotonic() >= deadline or result['faces'] >= 4000:
+        seam = labels is not None and np.ptp(labels[group]) != 0
+        tasks.append(('seam' if seam else 'intersection', group))
+    if len(rims):
+        free = max(1, slots-len(tasks))
+        for i in np.linspace(0, len(rims)-1, min(len(rims), free), dtype=int):
+            tasks.append(('rim', rims[int(i)]))
+        if len(rims) > free:
+            limit('probe:rims', len(rims), free, 'representative_sample', result)
+    result.update(clusters=count+len(rims)+int(bool(folds)), selected=len(tasks))
+    for kind, group in tasks:
+        if time.monotonic() >= deadline:
+            result['reason'] = 'time_budget'
             break
-        if len(group) > 4000-result['faces']:
-            continue
-        patch = mm.FaceBitSet()
-        for face in group:
-            patch.autoResizeSet(mm.FaceId(int(face)))
-        mm.expand(mesh.topology, patch, 2)
-        if patch.count() > 4000-result['faces']:
-            continue
-        result['faces'] += patch.count()
+        left = budget-result['faces']
+        sample = dict(kind=kind, required_mm=None, faces=0)
         try:
-            sample = _probe(mesh.cloneRegion(patch), mm, deadline)
+            if kind == 'rim':
+                loop = mm.trackRightBoundaryLoop(mesh.topology, group)
+                rim_cap = min(left, 64+math.isqrt(n))
+                if len(loop) > rim_cap:
+                    limit('probe:rim_edges', len(loop), rim_cap, 'plane_test_on_repair', result)
+                    raise ValueError('large_rim')
+                sample.update(_test_rim(mesh, loop, mm, left))
+            else:
+                if kind == 'fold':
+                    size = n
+                elif kind == 'seam':
+                    bodies = np.isin(labels, np.unique(labels[group]))
+                    size = int(bodies.sum())
+                else:
+                    size = len(group)
+                if size > left:
+                    limit('probe:'+kind, size, left, 'full_repair', result)
+                    raise ValueError('face_budget')
+                if kind == 'fold':
+                    patch = mm.Mesh(mesh)
+                else:
+                    if kind == 'seam':
+                        region = mn.faceBitSetFromBools(bodies)
+                    else:
+                        region = mm.FaceBitSet()
+                        for face in group:
+                            region.autoResizeSet(mm.FaceId(int(face)))
+                        mm.expand(mesh.topology, region, 2)
+                        if region.count() > left:
+                            limit('probe:patch', region.count(), left, 'full_repair', result)
+                            raise ValueError('face_budget')
+                    patch = mesh.cloneRegion(region)
+                sample['faces'] = patch.topology.numValidFaces()
+                trial = (_probe(patch, mm, deadline) if kind == 'intersection' else
+                         _closed_trial(patch, mm, kind, deadline, q))
+                sample.update(trial or {})
+                if sample['required_mm'] is None:
+                    sample['reason'] = 'local_trial_failed'
         except TimeoutError:
+            result['reason'] = 'time_budget'
             break
-        if sample is not None:
-            result['samples'].append(dict(sample, faces=patch.count()))
+        except (ValueError, RuntimeError, IndexError, TypeError, np.linalg.LinAlgError) as exc:
+            sample['reason'] = str(exc)[:160]
+        result['faces'] += sample['faces']
+        result['samples'].append(sample)
     samples = result['samples']
-    result['complete'] = len(samples) == count and bool(samples)
+    result['complete'] = (len(samples) == result['clusters'] and bool(samples) and not result['limits_hit']
+                          and all(s['required_mm'] is not None for s in samples))
     if samples:
-        for q in PROBE_MM:
-            solved = sum(s['required_mm'] is not None and s['required_mm'] <= q for s in samples)
-            result['trials'].append(dict(q=q, success_rate=solved/len(samples), unresolved=len(samples)-solved))
+        result['trials'] = [_rate(samples, step) for step in PROBE_MM]
     result['elapsed_seconds'] = time.monotonic()-started
     return result
+
+
+def _rate(samples, q):
+    from collections import Counter
+    reasons = Counter(s.get('reason') or 'distance' for s in samples
+                      if s['required_mm'] is None or s['required_mm'] > q)
+    failed = sum(reasons.values())
+    return dict(q=q, success_rate=(len(samples)-failed)/len(samples), solved=len(samples)-failed,
+                unresolved=failed, reasons=dict(reasons))
 
 
 def apply(hint, data, settings):
@@ -139,20 +275,25 @@ def apply(hint, data, settings):
         return hint
     floor = minimum_step(hint['physical_floor_mm'])
     limit = min(hint.get('detail_limit_mm') or .5, hint.get('wall_limit_mm') or .5)
-    acceptable = [t for t in data['trials'] if t['success_rate'] >= .95 and floor <= t['q'] <= limit]
+    acceptable = [t for t in data['trials'] if t['success_rate'] == 1. and floor <= t['q'] <= limit]
     q = hint.get('surface_mm')
     if q:
         data['at_recommendation'] = sum(s['required_mm'] is not None and s['required_mm'] <= q
                                         for s in data['samples'])/len(data['samples'])
-    if not data['complete'] or hint['status'] != 'recommended':
+    data['options'] = [_rate(data['samples'], step) for step in sorted({hint[key] for key in
+                       ('surface_mm', 'production_option_mm', 'detail_option_mm', 'repair_option_mm')
+                       if hint.get(key)} | {settings.quality_mm})]
+    # Preserving a rim alone says nothing about a safe decimation scale.
+    if (not data['complete'] or hint['status'] != 'recommended'
+            or all(s.get('kind') == 'rim' for s in data['samples'])):
         return hint
     if acceptable:
         value = minimum_step(acceptable[0]['q'])
         # A larger step than the verified detail trial needs a separate full test.
         if value <= min(limit, q):
             hint.update(surface_mm=value, reason='repair_probe', label='Пробный ремонт участков')
-        elif data['at_recommendation'] < .95:
+        elif data['at_recommendation'] < 1.:
             hint.update(status='conflict', reason='repair_floor_conflict', surface_mm=None, repair_option_mm=value)
-    elif data['at_recommendation'] < .95:
+    elif data['at_recommendation'] < 1.:
         hint.update(status='conflict', reason='repair_floor_conflict', surface_mm=None)
     return priced_advice(hint, settings.quality_mm)

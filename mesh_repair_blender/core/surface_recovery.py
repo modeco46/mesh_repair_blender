@@ -147,16 +147,49 @@ def _solid_components(mesh, mm, settings):
     if info['components']*((info['triangles']+7)//8) > 128*1024**2:
         raise ValueError('Слишком много фрагментов после объединения.')
     keep = mm.FaceBitSet()
-    q = settings.quality_mm
+    flakes = mm.FaceBitSet()
     for region in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh)):
         volume = mesh.volume(region)
         # The Boolean may split off zero-thickness sheets when rounded to
         # float32. Keep substantial cavities too, even with reversed winding.
         if not math.isfinite(volume):
             raise ValueError('Не удалось проверить объём оболочки.')
-        if (volume > 0 and (not settings.remove_small_shells or volume > q**3)
-                or abs(volume) > mesh.area(region)*q*.5):
+        # A reversed lens inside a Boolean is a cavity. When the user
+        # permits filling, omit sub-resolution lenses, never a detached
+        # positive solid merely because its volume is below q cubed.
+        if (volume > 0 and settings.remove_small_shells and not settings.preserve_cavities and
+                volume < mesh.area(region)*settings.quality_mm*.01):
+            flakes |= region
+        elif volume > 0 or volume < 0 and (settings.preserve_cavities or
+                                         -volume > mesh.area(region)*settings.quality_mm*.5):
             keep |= region
+        elif volume < 0:
+            from .work import active
+            if active():
+                active().report.setdefault('boolean_lenses', []).append(
+                    dict(faces=region.count(), signed_volume_mm3=volume))
+    if flakes.any():
+        # A sub-resolution lens is not automatically debris. Require the
+        # remaining surface to cover the entire fragment, including edges.
+        from .work import active, capacity, limit
+        cap = capacity(info['triangles'])['patch_faces']
+        if not keep.any() or flakes.count() > cap:
+            if flakes.count() > cap:
+                limit('boolean:thin_sheets', flakes.count(), cap, 'retain_components')
+            keep |= flakes
+        else:
+            from .reduction import verify_surface_bound
+            core = mesh.cloneRegion(keep)
+            thin = mesh.cloneRegion(flakes)
+            try:
+                proof = verify_surface_bound(thin, core, settings.quality_mm*.5,
+                                             max_checks=max(65536, 32*flakes.count()), one_way=True)
+            except (RuntimeError, ValueError, MemoryError):
+                proof = {'verified': False}
+            if not proof['verified']:
+                keep |= flakes
+            elif active():
+                active().report.setdefault('boolean_layers', []).append(dict(faces=flakes.count(), proof=proof))
     if not keep.any():
         raise ValueError('После объединения не осталось объёмных оболочек.')
     return mesh.cloneRegion(keep)
@@ -196,7 +229,10 @@ def check_occupancy(closed, result, mm, q, audit, deadline=math.inf):
             check_deadline(deadline)
             a, b = [mm.signedDistanceToMesh(mm.MeshPart(m), mm.Vector3f(*p), options) for m in (closed, result)]
             if a is None or b is None or not math.isfinite(a+b) or (a*b < 0 and min(abs(a), abs(b)) > q):
+                audit.update(accepted=False, point_mm=p.tolist(),
+                             disagreement_mm3=len(different)*box_volume/len(points))
                 return False
+    audit['accepted'] = True
     return True
 
 
@@ -337,6 +373,20 @@ def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit, *, initi
             trial, hits = candidate, remaining
         elif expand:
             break
+    if hits.any() and not settings.preserve_cavities:
+        from .layers import peel
+        layer = audit.setdefault('sheet_repair', {'op': 'OP-10', 'accepted': False})
+        try:
+            patch = mm.FaceBitSet(hits)
+            mm.expand(trial.topology, patch, 1)
+            proposal = peel(trial, patch, mm, settings.quality_mm, layer)
+            remaining = mm.findSelfCollidingTrianglesBS(mm.MeshPart(proposal))
+            if (remaining.count() < hits.count() and proposal.topology.checkValidity()
+                    and abs(proposal.volume()-raw.volume()) <= settings.quality_mm*raw.area()):
+                trial, hits = proposal, remaining
+                layer['accepted'] = True
+        except (ValueError, MemoryError, RuntimeError) as exc:
+            layer['reason'] = str(exc)
     # hits belongs to the exact retained snapshot, including when a cut
     # failed to improve it. Reuse this global test until the next edit.
     info = dict(topology_info(trial, mm), self_intersecting_faces=hits.count())
@@ -349,12 +399,45 @@ def _resolve_seams(raw, mm, settings, tracker, report, deadline, audit, *, initi
     return trial, info
 
 
+def _judge_fit(source, operands, result, after, volume, slack, mm, settings, tracker, report,
+               deadline, audit, whole, exposed=None):
+    """A complete solid may still be useful for review. Never offer an operand."""
+    from .work import active
+    q, accel = settings.quality_mm, report['acceleration']
+    ledger = active()
+    retain = whole and ledger is not None and ledger.report is report
+    try:
+        result, after = verify_and_fit(source, result, after, mm, q, accel, tracker, deadline, audit, retain=True,
+                                       local_grid=settings.local_voxel_patch)
+    except (ValueError, RuntimeError, MemoryError) as exc:
+        if not retain:
+            raise
+        audit['surface'] = dict(accepted=False, level='UNKNOWN', why=str(exc))
+    audit['after'] = after
+    if exposed is not None and len(exposed):
+        audit['buried_cap_samples'] = _verify_caps(exposed, source, result, mm, q, accel, deadline)
+    surface = audit['surface']
+    occ = audit.setdefault('occupancy', {})
+    if not surface['accepted'] and not retain:
+        raise ValueError('Отклонение поверхности на стыках превышает допуск.')
+    occupied = check_occupancy(operands, result, mm, q, occ, deadline)
+    volume_ok = abs(volume-after['signed_volume_mm3']) <= slack
+    occ['accepted'] = occupied and volume_ok
+    if surface['accepted'] and occ['accepted']:
+        return result, after
+    why = ('occupancy_changed' if not occupied else 'volume_changed' if not volume_ok
+           else surface.get('why') or 'surface_distance')
+    if retain:
+        ledger.offer(result, after, 'seams', surface, mm, why=why, occupancy=occ)
+    raise ValueError('Объединение изменило внутренний объём.' if not occ['accepted']
+                     else 'Отклонение поверхности на стыках превышает допуск.')
+
+
 def recover_union(source, operands, raw, mm, settings, tracker, report, deadline, audit, *,
-                  checked=None, initial_collisions=None):
+                  checked=None, initial_collisions=None, whole=True):
     """Recover a closed Boolean on a single operand or an assembled solid."""
     from .engine import valid
     check_deadline(deadline)
-    q, accel = settings.quality_mm, report['acceleration']
     if checked is None:
         solid = _solid_components(raw, mm, settings)
         if solid is not raw:
@@ -368,11 +451,8 @@ def recover_union(source, operands, raw, mm, settings, tracker, report, deadline
     if not valid(after):
         raise ValueError('На стыках объединённых тел остались пересечения.')
     tracker.update(60, 'Проверка формы объединения')
-    result, after = verify_and_fit(source, result, after, mm, q, accel, tracker, deadline, audit)
-    if abs(raw.volume()-after['signed_volume_mm3']) > q*raw.area():
-        raise ValueError('Правка стыков изменила объём.')
-    if not check_occupancy(operands, result, mm, q, audit.setdefault('occupancy', {}), deadline):
-        raise ValueError('Объединение изменило внутренний объём.')
+    result, after = _judge_fit(source, operands, result, after, raw.volume(), settings.quality_mm*raw.area(),
+                               mm, settings, tracker, report, deadline, audit, whole)
     check_deadline(deadline)
     audit.update(accepted=True, after=after)
     return result, after
@@ -392,7 +472,7 @@ def recover(source, mm, settings, tracker, report, folder):
     """Last surface attempt, retaining the unaltered input and the voxel route on any failure."""
     from .engine import valid
     start = time.monotonic()
-    deadline = start+min(settings.union_max_seconds, 60.)
+    deadline = math.inf
     audit = report['surface_recovery'] = {'accepted': False}
     accel = report['acceleration']
     q = settings.quality_mm
@@ -433,23 +513,11 @@ def recover(source, mm, settings, tracker, report, folder):
         audit['after'] = after
         if not valid(after) or abs(after['signed_volume_mm3']-volume) > slack:
             raise ValueError('Не удалось сохранить замкнутость и объём при исправлении стыков.')
-        # Allow a bounded window for local corrections on slower CPUs, but
-        # only if the exact solver and seam repair completed within budget.
-        check_deadline(deadline)
-        deadline = min(start+settings.union_max_seconds, max(deadline, time.monotonic()+20.))
         tracker.update(60, 'Проверка формы и объёма по исходнику')
-        if exposed is not None and len(exposed):
-            audit['buried_cap_samples'] = _verify_caps(exposed, source, candidate, mm, q, accel, deadline)
         del raw
-        candidate, after = verify_and_fit(source, candidate, after, mm, q, accel, tracker, deadline, audit)
-        audit['after'] = after
-        if abs(after['signed_volume_mm3']-volume) > slack:
-            raise ValueError('Локальная правка изменила объём.')
-        if exposed is not None and len(exposed) and ('local_fit' in audit or 'removed_fins' in audit):
-            audit['buried_cap_samples'] = _verify_caps(exposed, source, candidate, mm, q, accel, deadline)
+        candidate, after = _judge_fit(source, closed, candidate, after, volume, slack, mm, settings,
+                                      tracker, report, deadline, audit, True, exposed)
         del exposed
-        if not check_occupancy(closed, candidate, mm, q, audit.setdefault('occupancy', {}), deadline):
-            raise ValueError('Объединение изменило внутренний объём.')
         check_deadline(deadline)
         audit['accepted'] = True
         report['surface_union'] = {'accepted': True, 'method': 'verified_seams'}

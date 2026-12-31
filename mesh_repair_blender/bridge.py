@@ -51,7 +51,7 @@ def _write_triangle_block(stream, vertices: np.ndarray, faces: np.ndarray, start
     stream.write(records.tobytes())
 
 
-def write_selected_stl(context, destination, unit_mode: str, *, chunk_size: int = 262_144):
+def write_selected_stl(context, destination, unit_mode: str, *, chunk_size: int = 262_144, attributes=None):
     """Write selected evaluated mesh objects in world space to binary STL.
 
     Modifiers and Geometry Nodes are evaluated.  Negative object scales flip
@@ -69,7 +69,7 @@ def write_selected_stl(context, destination, unit_mode: str, *, chunk_size: int 
         stream.write(struct.pack("<I", 0))
         for source in objects:
             evaluated = source.evaluated_get(depsgraph)
-            mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
+            mesh = evaluated.to_mesh(preserve_all_data_layers=attributes is not None, depsgraph=depsgraph)
             try:
                 mesh.calc_loop_triangles()
                 triangle_count = len(mesh.loop_triangles)
@@ -84,6 +84,14 @@ def write_selected_stl(context, destination, unit_mode: str, *, chunk_size: int 
                 mesh.loop_triangles.foreach_get("vertices", faces.reshape(-1))
                 if np.linalg.det(matrix[:3, :3]) < 0:
                     faces[:, [1, 2]] = faces[:, [2, 1]]
+                if attributes is not None and 'error' not in attributes:
+                    from .attributes import capture
+                    try:
+                        capture(mesh, evaluated, faces, np.linalg.det(matrix[:3, :3]) < 0,
+                                total, attributes, destination.parent)
+                    except (RuntimeError, ValueError, MemoryError, OSError, IndexError, TypeError) as exc:
+                        attributes.clear()
+                        attributes['error'] = str(exc)
                 for start in range(0, triangle_count, chunk_size):
                     _write_triangle_block(stream, vertices, faces, start, min(start + chunk_size, triangle_count))
                 total += triangle_count
@@ -95,6 +103,9 @@ def write_selected_stl(context, destination, unit_mode: str, *, chunk_size: int 
             raise ValueError("Binary STL cannot contain more than 4,294,967,295 triangles.")
         stream.seek(80)
         stream.write(struct.pack("<I", total))
+    if attributes:
+        from .attributes import snapshot
+        snapshot(attributes, destination)
     return {"objects": len(objects), "triangles": total, "mm_per_blender_unit": factor}
 
 

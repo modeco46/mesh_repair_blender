@@ -16,6 +16,8 @@ class Verdict:
     max_mm: float | None = None
     regions: list = field(default_factory=list)
     bound_valid: bool = False
+    why: str = ''
+    overlap_mm3: float | None = None
 
     @property
     def accepted(self):
@@ -33,6 +35,7 @@ class Policy:
     q: float
     diagonal: float = 0.
     protected: bool = False
+    defect_types: frozenset = frozenset()
 
     @property
     def beta(self):
@@ -40,11 +43,13 @@ class Policy:
 
     def judge(self, maximum, regions=(), *, bound=False, allowance=None):
         if maximum is None or not math.isfinite(maximum) or maximum < 0:
-            return Verdict()
+            return Verdict(why='measurement_unavailable')
         level = 'STRICT' if maximum <= self.q else 'OVER'
-        if (level == 'OVER' and not self.protected and maximum <= self.q*LOCAL_FACTOR
+        sensitive = self.defect_types.intersection({'thin_wall', 'cavity', 'projected_back', 'contact_hull'})
+        factor = 1.05 if 'plane' in self.defect_types else LOCAL_FACTOR
+        if (level == 'OVER' and not self.protected and not sensitive and maximum <= self.q*factor
                 and allowance and allowance.get('accepted') and allowance.get('cpu_confirmed')
-                and 0 < len(allowance['centers_mm']) <= MAX_REGIONS
+                and 0 < len(allowance['centers_mm']) <= allowance.get('max_regions', MAX_REGIONS)
                 and allowance.get('radius_mm', math.inf) <= REGION_RADIUS_IN_STEPS*self.q
                 and sum(d['affected_area_fraction'] for d in allowance['directions'].values()) <= MAX_AREA_FRACTION):
             level = 'LOCAL'

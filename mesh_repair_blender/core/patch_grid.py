@@ -34,8 +34,6 @@ def _crossing(mesh, mm, center, normal, q, deadline, log):
         if not i:
             cost = (time.monotonic()-start)*len(xyz)/len(sampled[0])
             log['estimated_seconds'] = cost
-            if start+cost > deadline:
-                raise TimeoutError('local_grid_budget')
     data = np.concatenate(sampled).reshape(shape)
     line = np.linspace(-2*q, 2*q, 33)
     samples = map_coordinates(data, 6 + np.outer(normal, line/h), order=1)

@@ -1,11 +1,10 @@
 """Bounded proposals on a private copy of the last verified solid."""
 import math
-import time
 
 import numpy as np
 
 from .adaptive import check_deadline
-from .canonical import signature
+from .work import capacity, limit, step
 from .measure import measure
 from .policy import DoubleTree
 from .transfer import indexable
@@ -19,8 +18,6 @@ def _sites(regions, q):
             continue
         centers.append(p)
         yield hit
-        if len(centers) >= 32:
-            return
 
 
 def _split(mesh, regions, mm, q, log):
@@ -99,17 +96,25 @@ def _remesh(mesh, reference, regions, mm, q, log, deadline):
     for hit in _sites(regions, q):
         patch.autoResizeSet(mm.FaceId(hit['face'] if hit['direction'] == 'result_to_input' else hit['target_face']))
     mm.expand(mesh.topology, patch, 1)
-    if patch.count() > 4096 or patch.count() == mesh.topology.numValidFaces():
+    size = mesh.topology.numValidFaces()
+    cap = capacity(size)['patch_faces']
+    if patch.count() > cap:
+        limit('OP-7:patch_faces', patch.count(), cap, 'split_clusters')
+        raise ValueError('patch_work_budget')
+    area = mesh.area(patch)
+    portion = area/max(mesh.area(), 1.e-30)
+    log['area_fraction'] = float(portion)
+    if patch.count() == size or portion > .5:
+        limit('OP-7:area_ppm', portion*1e6, 500000, 'layer_check')
         raise ValueError('not_a_local_patch')
     outside = mesh.topology.getValidFaces()-patch
     fixed = mm.getIncidentVerts(mesh.topology, outside)
     log['patch_faces'] = patch.count()
     params = mm.RemeshSettings()
     params.region, params.frozenBoundary, params.packMesh = patch, True, False
-    params.maxEdgeSplits = min(1024, patch.count()*4)
-    params.targetEdgeLen = max(q, math.sqrt(mesh.area(patch)/patch.count()))
+    params.maxEdgeSplits = min(cap, patch.count()*4)
+    params.targetEdgeLen = max(q, .65*math.sqrt(area/patch.count()))
     params.finalRelaxIters = 0
-    params.progressCallback = lambda _: time.monotonic() < deadline
     mm.remesh(trial, params)
     check_deadline(deadline)
     if (outside-trial.topology.getValidFaces()).any() or (fixed-trial.topology.getValidVerts()).any():
@@ -125,8 +130,9 @@ def _remesh(mesh, reference, regions, mm, q, log, deadline):
     free = ids(trial.topology.getValidVerts()-fixed)
     if len(free):
         distances, _, near = DoubleTree(reference).query(coords[free])
-        if distances.max() > 2*q:
-            raise ValueError('patch_too_far')
+        if not np.isfinite(distances).all():
+            raise ValueError('patch_projection_failed')
+        log['max_projection_mm'] = float(distances.max())
         for i, p in zip(free, near):
             trial.points[mm.VertId(int(i))] = mm.Vector3f(*p)
     trial.invalidateCaches()
@@ -137,61 +143,145 @@ def _remesh(mesh, reference, regions, mm, q, log, deadline):
     return trial
 
 
+def _face(hit):
+    return hit['target_face'] if hit['direction'] == 'exterior_to_result' else hit['face']
+
+
+def _groups(hits, q, budget):
+    """Fixed spatial identities outlive face renumbering when a trial is packed."""
+    from scipy.spatial import cKDTree
+    points = np.asarray([r['point_mm'] for r in hits])
+    tree = cKDTree(points)
+    seen = np.zeros(len(points), bool)
+    keep = []
+    for i, point in enumerate(points):
+        if not seen[i]:
+            keep.append(i)
+            seen[tree.query_ball_point(point, 2*q)] = True
+    if len(keep) > budget:
+        limit('regional:clusters', len(keep), budget, 'best_closed_candidate')
+    return cKDTree(points[keep[:budget]])
+
+
+def _scores(surface, centers, q):
+    scores = {}
+    hits = surface.get('regions', [])
+    if hits:
+        dist, ids = centers.query([h['point_mm'] for h in hits])
+        for hit, d, i in zip(hits, dist, ids):
+            key = int(i) if d <= 2*q else -1
+            scores.setdefault(key, []).append(hit)
+    return scores
+
+
+def _cost(items):
+    return (max((float(h['distance_mm']) for h in items), default=0.), len(items))
+
+
 def improve(source, mesh, info, mm, q, acceleration, deadline, audit, *, grid_seconds=0.):
-    """A proposal can never overwrite the best closed mesh until remeasured."""
+    """Try independent clusters in batches and keep only remeasured improvements."""
+    from meshlib import mrmeshnumpy as mn
     from .engine import diagnostics, same_closed_surface_topology, valid
     surface = audit['surface']
-    if surface['accepted'] or not surface.get('regions') or surface['max_mm'] > 2*q:
+    if surface['accepted'] or not surface.get('regions'):
         return mesh, info
     if mesh.topology.faceSize() != mesh.topology.numValidFaces() or mesh.topology.numValidVerts() != len(mesh.points.vec_):
         mesh = mm.Mesh(mesh)
         mesh.pack()
     logs = audit.setdefault('rounds', [])
-    seen = set()
     baseline_volume = info['signed_volume_mm3']
     slack = min(.02*baseline_volume, q*mesh.area())
-    remesh = False
-    for attempt in range(4+int(grid_seconds > 0)):
-        if time.monotonic() >= deadline or surface['accepted']:
+    budget = capacity(info['triangles'])
+    centers = _groups(surface['regions'], q, budget['clusters'])
+    scores = _scores(surface, centers, q)
+    # Three insertions per lineage. A failed split advances only that region.
+    advance = set()
+    ops = ['OP-6']*3+['OP-7', 'OP-10']
+    if grid_seconds > 0:
+        ops.append('OP-9')
+    for op in ops:
+        if surface['accepted']:
             break
-        # At most three insertions in a lineage, then one fixed-rim remesh.
-        voxel = remesh and grid_seconds > 0
-        if remesh and not voxel:
-            break
-        remesh = attempt == 3 or bool(logs and logs[-1].get('reason'))
-        log = dict(op='OP-9' if voxel else 'OP-7' if remesh else 'OP-6', before_mm=surface['max_mm'], accepted=False)
-        logs.append(log)
-        try:
-            if voxel:
-                from .patch_grid import proposal
-                stop = min(time.monotonic()+grid_seconds, deadline)
-                log['budget_seconds'] = grid_seconds
-                trial = proposal(mesh, source, surface['regions'], mm, q, log, stop)
-                check_deadline(stop)
-            elif remesh:
-                trial = _remesh(mesh, source, surface['regions'], mm, q, log, deadline)
-            else:
-                trial = _split(mesh, surface['regions'], mm, q, log)
-            check_deadline(deadline)
-            digest, _ = signature(trial)
-            if digest in seen:
+        pending = [sorted(i for i in scores if i >= 0 and (op != 'OP-6' or i not in advance))]
+        # Bound costly whole-mesh copies on adversarial batches. On independent
+        # geometry every site in the batch shares one measurement.
+        remaining = 1+2*math.ceil(math.log2(centers.n))
+        while pending and not surface['accepted']:
+            ids = [i for i in pending.pop() if i in scores]
+            if not ids:
+                continue
+            if remaining <= 0:
+                limit(op+':subdivisions', len(pending)+1, 0, 'next_operation')
                 break
-            seen.add(digest)
-            checked = diagnostics(trial, mm)
-            if (not valid(checked) or not same_closed_surface_topology(info, checked) or not indexable(trial, mm)
-                    or mm.findCloseVertices(trial, 0.).any()
-                    or abs(checked['signed_volume_mm3']-baseline_volume) > slack):
-                raise ValueError('topology_or_volume')
-            measurement = {}
-            verdict = measure(source, trial, mm, q, acceleration, measurement, deadline)
-            log.update(after_mm=verdict.max_mm, sha256=digest)
-            if (verdict.max_mm, measurement['over_count']) >= (surface['max_mm'], surface['over_count']):
-                raise ValueError('no_progress')
-            log.update(accepted=True, previous_regions=surface['regions'])
-            surface = audit['surface'] = measurement
-            mesh, info = trial, checked
-        except (ValueError, RuntimeError, MemoryError, TimeoutError, IndexError, np.linalg.LinAlgError) as exc:
-            log['reason'] = str(exc)
-        if voxel:
-            break
+            remaining -= 1
+            hits = [scores[i][0] for i in ids]
+            vertices, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
+            corners = vertices[faces[[_face(hit) for hit in hits]]]
+            steps = [step(tri[None], q) for tri in corners]
+            if op == 'OP-6':
+                far = {i for i, hit, h in zip(ids, hits, steps) if hit['distance_mm'] > 2*h}
+                advance.update(far)
+                ids = [i for i in ids if i not in far]
+                if not ids:
+                    continue
+                hits = [scores[i][0] for i in ids]
+            h = float(np.median(steps))
+            log = dict(op=op, clusters=len(ids), step_mm=h, before_mm=surface['max_mm'], accepted=False)
+            logs.append(log)
+            try:
+                check_deadline(deadline)
+                if op == 'OP-9':
+                    from .patch_grid import proposal
+                    if len(hits)*12**3 > budget['local_grid_cells']:
+                        limit('OP-9:cells', len(hits)*12**3, budget['local_grid_cells'], 'split_clusters')
+                        raise ValueError('grid_work_budget')
+                    trial = proposal(mesh, source, hits, mm, h, log, deadline)
+                elif op == 'OP-10':
+                    from .layers import peel
+                    patch = mm.FaceBitSet()
+                    for hit in hits:
+                        patch.autoResizeSet(mm.FaceId(_face(hit)))
+                    mm.expand(mesh.topology, patch, 1)
+                    trial = peel(mesh, patch, mm, h, log)
+                elif op == 'OP-7':
+                    trial = _remesh(mesh, source, hits, mm, h, log, deadline)
+                else:
+                    trial = _split(mesh, hits, mm, h, log)
+                checked = diagnostics(trial, mm)
+                if (not valid(checked) or not same_closed_surface_topology(info, checked) or not indexable(trial, mm)
+                        or mm.findCloseVertices(trial, 0.).any()
+                        or abs(checked['signed_volume_mm3']-baseline_volume) > slack):
+                    raise ValueError('topology_or_volume')
+                measurement = {}
+                verdict = measure(source, trial, mm, q, acceleration, measurement, deadline)
+                current = _scores(measurement, centers, q)
+                log.update(after_mm=verdict.max_mm, local_verdicts=[])
+                better = set()
+                for i in sorted(scores.keys() | current.keys()):
+                    before, after = _cost(scores.get(i, ())), _cost(current.get(i, ()))
+                    if after > before:
+                        raise ValueError('regional_regression')
+                    if i in ids:
+                        if after < before:
+                            better.add(i)
+                        log['local_verdicts'].append(dict(cluster=i, before_mm=before[0], after_mm=after[0],
+                                                          improved=after < before))
+                if not better or verdict.max_mm > surface['max_mm'] or (
+                        surface['over_count'] > len(surface['regions']) and
+                        measurement['over_count'] >= surface['over_count'] and verdict.max_mm >= surface['max_mm']):
+                    raise ValueError('no_progress')
+                log.update(accepted=True)
+                surface = audit['surface'] = measurement
+                mesh, info, scores = trial, checked, current
+                if op == 'OP-6':
+                    advance.update(set(ids)-better)
+            except (ValueError, RuntimeError, MemoryError, TimeoutError, IndexError, np.linalg.LinAlgError) as exc:
+                log['reason'] = str(exc)
+                if isinstance(exc, (MemoryError, TimeoutError)):
+                    return mesh, info
+                if len(ids) > 1 and str(exc) not in ('no_progress', 'no_grid_site', 'no_unambiguous_split', 'no_redundant_layer'):
+                    half = len(ids)//2
+                    pending.extend((ids[half:], ids[:half]))
+                elif op == 'OP-6':
+                    advance.update(ids)
     return mesh, info

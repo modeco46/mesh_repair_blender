@@ -195,8 +195,6 @@ def winding_slabs(mesh, mm, winding, params, completed, *, sharpen=False, budget
     try:
         completed(progress.copy())
         while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError('Истёк лимит времени уточнения winding.')
             started = time.monotonic()
             z = mesher.nextZ()
             size = mm.Vector3i(dims.x, dims.y, min(depth, dims.z-z))

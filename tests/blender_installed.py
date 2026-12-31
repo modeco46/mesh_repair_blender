@@ -63,16 +63,16 @@ def check_large_repair(addon):
     assert 0 <= hint["elapsed_seconds"] <= hint["budget_seconds"] + .2 and hint["budget_seconds"] == 12, hint
     assert hint["curve"]["scope"] == "spatial_sample" and hint["curve"]["counted_faces"] < 50000, hint
     assert hint["current"]["voxel_ratio"] > 0 and hint["surface_mm"] >= .002, hint
-    if hint.get("applied_on_check"):
-        assert abs(bpy.context.scene.mesh_repair_settings.quality_mm - hint["surface_mm"]) < 1e-6
+    if hint.get("use_on_repair"):
+        assert abs(bpy.context.scene.mesh_repair_settings.quality_mm - .01) < 1e-6
     bpy.context.scene.mesh_repair_settings.quality_mm = .01  # Exercise a manual override.
     print("INSTALLED_DENSE_ADVICE", hint["status"], hint["reason"], hint["surface_mm"],
           hint["elapsed_seconds"], checked["elapsed_seconds"])
     # Exercise the explicit volume backend independently of surface routing.
-    bpy.context.scene.mesh_repair_settings.offer_voxels = True
+    bpy.context.scene.mesh_repair_settings.voxel_mode = 'manual'
     assert bpy.ops.mesh_repair.repair_selected("INVOKE_DEFAULT", request_voxels=True) == {"RUNNING_MODAL"}
     runtime, report = finish(addon, addon._ACTIVE, timeout=420)
-    bpy.context.scene.mesh_repair_settings.offer_voxels = False
+    bpy.context.scene.mesh_repair_settings.voxel_mode = 'off'
     assert runtime.stage == 'Готово', report.get('error', runtime.message)
     assert report['before']['triangles'] == 2_159_998
     assert report['algorithm'] == 'closed_openvdb_level_set', report['voxel_passes']
@@ -134,10 +134,10 @@ def check_open_relief(addon):
     bpy.ops.object.select_all(action='DESELECT')
     source.select_set(True)
     bpy.context.scene.mesh_repair_settings.quality_mm = .02
-    bpy.context.scene.mesh_repair_settings.offer_voxels = True
+    bpy.context.scene.mesh_repair_settings.voxel_mode = 'manual'
     assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT', request_voxels=True) == {'RUNNING_MODAL'}
     runtime, report = finish(addon, addon._ACTIVE, timeout=420)
-    bpy.context.scene.mesh_repair_settings.offer_voxels = False
+    bpy.context.scene.mesh_repair_settings.voxel_mode = 'off'
     assert runtime.stage == 'Готово', report.get('error', runtime.message)
     strategy = report['boundary_band']
     assert strategy['accepted'] and strategy['method'] == 'oriented_scan', strategy
@@ -321,8 +321,9 @@ def check_single_shell(addon):
     addon._settings_dict = low_budget
     try:
         settings = bpy.context.scene.mesh_repair_settings
-        assert not settings.offer_voxels and settings_dict(settings)['voxel_policy'] == 'off'
-        settings.offer_voxels = True
+        settings.voxel_mode = 'off'
+        assert settings_dict(settings)['voxel_policy'] == 'off'
+        settings.voxel_mode = 'manual'
         assert bpy.ops.mesh_repair.repair_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
         runtime, paused = finish(addon, addon._ACTIVE)
         assert paused['status'] == 'voxel_fallback_available' and not paused['voxel_passes']
@@ -343,7 +344,7 @@ def check_single_shell(addon):
         print('INSTALLED_VOXEL_FALLBACK_BUTTON_OK', resumed['after']['triangles'])
     finally:
         addon._settings_dict = settings_dict
-        settings.offer_voxels = False
+        settings.voxel_mode = 'off'
 
 
 def check_sloping_relief(addon):
@@ -407,7 +408,7 @@ def check_redundant_walls(addon):
         assert len(runtime.result_object.data.polygons) == 32
         with tempfile.TemporaryDirectory() as temp:
             path = str(Path(temp)/'frame.stl')
-            assert bpy.ops.mesh_repair.save_result(filepath=path) == {'FINISHED'}
+            assert bpy.ops.mesh_repair.export_stl(filepath=path) == {'FINISHED'}
             assert bpy.ops.wm.stl_import(filepath=path) == {'FINISHED'}
             loaded = bpy.context.active_object.data
             assert len(loaded.vertices) == 16 and len(loaded.polygons) == 32
@@ -438,7 +439,6 @@ def check_plane_offer(addon):
     bpy.context.view_layer.objects.active = source
     bpy.context.view_layer.update()
     settings = bpy.context.scene.mesh_repair_settings
-    settings.strict_tolerance = False
     settings.quality_mm = .04
     assert not bpy.ops.mesh_repair.close_plane.poll()
     assert bpy.ops.mesh_repair.check_selected('INVOKE_DEFAULT') == {'RUNNING_MODAL'}
@@ -493,7 +493,7 @@ def check_hollow(addon):
         assert runtime.stage == 'Готово', runtime.message
         assert repair['settings']['preserve_cavities'] is preserve
         assert runtime.cavity_count == (1 if preserve else -1)
-        assert repair['blender_addon_version'] == '2.1.3' and repair['engine_revision'] == 'blender-2.1.3'
+        assert repair['blender_addon_version'] == '2.2.0' and repair['engine_revision'] == 'blender-2.2.0'
         info = repair['after']
         assert info['components'] == 1+int(preserve) and abs(info['signed_volume_mm3']-volume) < 1e-4
         assert info['self_intersecting_faces'] == info['boundary_loops'] == 0
@@ -520,7 +520,7 @@ def main():
     scene.unit_settings.scale_length = .001
     bpy.ops.wm.stl_import(filepath=os.environ["MESH_REPAIR_FIXTURE"])
     settings = scene.mesh_repair_settings
-    assert abs(settings.quality_mm - .02) < 1e-6 and not settings.disable_cuda
+    assert abs(settings.quality_mm - .02) < 1e-6 and not hasattr(settings, "disable_cuda")
     source = bpy.context.active_object
     assert len(source.data.polygons) > 190000
     # Use a separate simple object to check installation, early completion and automatic application.
@@ -530,7 +530,7 @@ def main():
     runtime, cube_report = finish(addon, addon._ACTIVE)
     hint = cube_report["tolerance_advice"]
     assert hint["surface_mm"] == .04 and hint["elapsed_seconds"] < 5, hint
-    assert hint["applied_on_check"] and abs(settings.quality_mm-.04) < 1e-6
+    assert abs(hint["use_on_repair"]-.04) < 1e-6 and abs(settings.quality_mm-.02) < 1e-6
     settings.quality_mm = .02
     assert bpy.ops.mesh_repair.apply_tolerance() == {"FINISHED"}
     assert abs(settings.quality_mm-.04) < 1e-6 and not runtime.busy
@@ -563,7 +563,7 @@ def main():
     job = addon._ACTIVE
     runtime, report = finish(addon, job)
     assert runtime.stage == "Готово", report.get("error", runtime.message)
-    assert report["blender_addon_version"] == "2.1.3" and report["engine_revision"] == "blender-2.1.3"
+    assert report["blender_addon_version"] == "2.2.0" and report["engine_revision"] == "blender-2.2.0"
     assert job["diagnostics"]["after_hole_filling"] == report["after_hole_filling"]
     info = report["after"]
     assert info["closed"] and info["topology_valid"] and info["components"] == 1

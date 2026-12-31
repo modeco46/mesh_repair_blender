@@ -76,7 +76,6 @@ def repair_boolean_residual(reference, current, info, mm, q, acceleration, folde
     audit = {'accepted': False, 'attempts': []}
     if not 0 < info['self_intersecting_faces'] <= 64 or info['triangles'] > 1_000_000:
         return current, info, audit
-    deadline = min(deadline, time.monotonic()+4.)
     hits = mm.findSelfCollidingTrianglesBS(mm.MeshPart(current))
     region = mm.FaceBitSet(hits)
     mm.expand(current.topology, region, 1)
@@ -124,7 +123,7 @@ def repair_boolean_residual(reference, current, info, mm, q, acceleration, folde
         audit['attempts'].append('bounded_vertex_shift')
         vertices = mm.getIncidentVerts(current.topology, hits)
         trial = mm.Mesh(current)
-        shift_deadline = min(deadline, time.monotonic()+1.)
+        shift_deadline = deadline
         for v in list(vertices)[:12]:
             if time.monotonic() >= shift_deadline:
                 break

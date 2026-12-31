@@ -30,7 +30,8 @@ def _split(mesh, regions, mm, q, log):
     for hit in _sites(regions, q):
         reverse = hit['direction'] == 'exterior_to_result'
         face = hit['target_face'] if reverse else hit['face']
-        if hit['distance_mm'] > 2*q or used.intersection(faces[face]):
+        h = hit.get('step_mm', q)
+        if hit['distance_mm'] > 2*h or used.intersection(faces[face]):
             continue
         xyz = np.asarray(hit['point_mm'] if reverse else hit['projection_mm'])
         abc = vertices[faces[face]]
@@ -75,7 +76,7 @@ def _split(mesh, regions, mm, q, log):
                 trial.points[added] = mm.Vector3f(*(origin + fraction*(xyz-origin)))
             for child, old_normal in children:
                 normal = trial.dirDblArea(child)
-                if normal.length() < .005*q*q or mm.dot(normal, old_normal) <= 0:
+                if normal.length() < .005*h*h or mm.dot(normal, old_normal) <= 0:
                     break
             else:
                 break
@@ -147,6 +148,18 @@ def _face(hit):
     return hit['target_face'] if hit['direction'] == 'exterior_to_result' else hit['face']
 
 
+def _steps(mesh, vertices, faces, ids, scores, mm, q):
+    """Use the 1-ring for curvature. A single triangle always has a constant normal."""
+    edges = [mm.EdgeId() for _ in range(3)]
+    result = {}
+    for i in ids:
+        face = _face(scores[i][0])
+        mesh.topology.getTriEdges(mm.FaceId(face), *edges)
+        ring = [face]+[int(mesh.topology.right(e)) for e in edges if mesh.topology.right(e).valid()]
+        result[i] = step(vertices[faces[ring]], q)
+    return result
+
+
 def _groups(hits, q, budget):
     """Fixed spatial identities outlive face renumbering when a trial is packed."""
     from scipy.spatial import cKDTree
@@ -216,16 +229,15 @@ def improve(source, mesh, info, mm, q, acceleration, deadline, audit, *, grid_se
             remaining -= 1
             hits = [scores[i][0] for i in ids]
             vertices, faces = mn.getNumpyVerts(mesh), mn.getNumpyFaces(mesh.topology)
-            corners = vertices[faces[[_face(hit) for hit in hits]]]
-            steps = [step(tri[None], q) for tri in corners]
+            steps = _steps(mesh, vertices, faces, ids, scores, mm, q)
             if op == 'OP-6':
-                far = {i for i, hit, h in zip(ids, hits, steps) if hit['distance_mm'] > 2*h}
+                far = {i for i, hit in zip(ids, hits) if hit['distance_mm'] > 2*steps[i]}
                 advance.update(far)
                 ids = [i for i in ids if i not in far]
                 if not ids:
                     continue
-                hits = [scores[i][0] for i in ids]
-            h = float(np.median(steps))
+                hits = [dict(scores[i][0], step_mm=steps[i]) for i in ids]
+            h = float(np.median([steps[i] for i in ids]))
             log = dict(op=op, clusters=len(ids), step_mm=h, before_mm=surface['max_mm'], accepted=False)
             logs.append(log)
             try:

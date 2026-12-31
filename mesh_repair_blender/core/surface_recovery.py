@@ -169,8 +169,8 @@ def _solid_components(mesh, mm, settings):
                 active().report.setdefault('boolean_lenses', []).append(
                     dict(faces=region.count(), signed_volume_mm3=volume))
     if flakes.any():
-        # A sub-resolution lens is not automatically debris. Require the
-        # remaining surface to cover the entire fragment, including edges.
+        # Check complete components against the remaining solid. Keep
+        # isolated details and ambiguous patches even at very small volume.
         from .work import active, capacity, limit
         cap = capacity(info['triangles'])['patch_faces']
         if not keep.any() or flakes.count() > cap:
@@ -178,18 +178,15 @@ def _solid_components(mesh, mm, settings):
                 limit('boolean:thin_sheets', flakes.count(), cap, 'retain_components')
             keep |= flakes
         else:
-            from .reduction import verify_surface_bound
-            core = mesh.cloneRegion(keep)
-            thin = mesh.cloneRegion(flakes)
+            from .layers import filter_slivers
+            item = {}
             try:
-                proof = verify_surface_bound(thin, core, settings.quality_mm*.5,
-                                             max_checks=max(65536, 32*flakes.count()), one_way=True)
-            except (RuntimeError, ValueError, MemoryError):
-                proof = {'verified': False}
-            if not proof['verified']:
+                keep |= filter_slivers(mesh, keep, flakes, mm, settings.quality_mm, item)
+            except (ValueError, RuntimeError, MemoryError, IndexError) as exc:
+                item.update(reason=str(exc), removed_faces=0)
                 keep |= flakes
-            elif active():
-                active().report.setdefault('boolean_layers', []).append(dict(faces=flakes.count(), proof=proof))
+            if active():
+                active().report.setdefault('boolean_layers', []).append(item)
     if not keep.any():
         raise ValueError('После объединения не осталось объёмных оболочек.')
     return mesh.cloneRegion(keep)

@@ -2191,10 +2191,18 @@ def _run(source, settings, emit, progress, folder, report=None, *, array_output=
     # the original solids before deduplication or filling their apparent rims.
     try_sheets = (duplicated.value and not settings.strict_tolerance
                   and not settings.request_voxel_fallback and settings.union_max_seconds > 0)
+    # Decouple cleanup from acceptance. A finely tessellated thin part
+    # should not be welded at the same scale as a coarse part of the same size.
+    from .work import step
+    faces = mn.getNumpyFaces(mesh.topology)
+    stride = max(1, math.ceil(len(faces)/4096))
+    h = step(mn.getNumpyVerts(mesh)[faces[::stride]], settings.quality_mm)
+    del faces
+    report['work_budget']['cleanup_step_mm'] = h
     mesh, orientation = prepare_orientation(mesh, mm,
         tracker.callback(5, 12, 'Согласование ориентации'),
-        settings.quality_mm*.1 if settings.weld_close_vertices else 0,
-        sheet_settings=settings if try_sheets else None, fin_tolerance=.25*settings.quality_mm)
+        h*.1 if settings.weld_close_vertices else 0,
+        sheet_settings=settings if try_sheets else None, fin_tolerance=.25*h)
     shared_sheets = orientation.get('method') == 'shared_sheets'
     report['orientation'] = orientation
     report['steps'].append({'name': 'Согласование ориентации', **orientation})

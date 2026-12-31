@@ -105,3 +105,49 @@ def supported_skins(mesh, mm, q, log):
         return mesh
     log.update(accepted=True, removed_faces=active.count())
     return solid
+
+
+def filter_slivers(mesh, core_faces, slivers, mm, q, log):
+    """Classify complete Boolean slivers independently against a fixed core.
+
+    A buried sliver can be far from the exterior. It must not prevent a
+    different, surface-supported sliver from passing its one-way bound.
+    An isolated positive solid is never deleted by a thickness test alone.
+    """
+    from meshlib import mrmeshnumpy as mn
+    from .policy import DoubleTree
+    from .reduction import verify_surface_bound
+    core = mesh.cloneRegion(core_faces)
+    rows = np.flatnonzero(mn.getNumpyBitSet(slivers))
+    tri = mn.getNumpyVerts(mesh)[mn.getNumpyFaces(mesh.topology)[rows]].astype(np.float64)
+    interior, _, _ = sides(core, tri, mm, q)
+    tree = DoubleTree(core)
+    distances = tree.query(tri.reshape(-1, 3))[0].reshape(-1, 3)
+    # Interior sheets need independent evidence at corners and edge midpoints.
+    # Near the wall, prove support for the entire triangle instead.
+    deep = interior & (distances.min(axis=1) > q*.5)
+    if deep.any():
+        points = tri[deep]
+        samples = np.concatenate((points, (points+np.roll(points, 1, axis=1))*.5), axis=1)
+        winding = mm.std_vector_float()
+        mm.IFastWindingNumber.calcFromVector(mm.FastWindingNumber(core), winding,
+            mn.fromNumpyArray(samples.reshape(-1, 3).astype(np.float32)), 3.)
+        weights = np.fromiter(winding, dtype=np.float64).reshape(-1, 6)
+        deep[deep] = (np.isfinite(weights) & (weights > .85)).all(axis=1)
+
+    removed, near = mm.FaceBitSet(), mm.FaceBitSet()
+    for region in mm.MeshComponents.getAllComponents(mm.MeshPart(mesh, slivers)):
+        ids = np.searchsorted(rows, np.flatnonzero(mn.getNumpyBitSet(region)))
+        if deep[ids].all():
+            removed |= region
+        elif distances[ids].max() <= q*.5:
+            near |= region
+    log.update(op='OP-10', interior_faces=removed.count(), near_faces=near.count())
+    if near.any():
+        proof = verify_surface_bound(mesh.cloneRegion(near), core, q*.5, one_way=True,
+                                     max_checks=max(65536, 32*near.count()), acceleration={'cuda_disabled': True})
+        log['proof'] = proof
+        if proof['verified']:
+            removed |= near
+    log.update(removed_faces=removed.count(), retained_faces=len(rows)-removed.count())
+    return slivers-removed

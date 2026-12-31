@@ -145,7 +145,7 @@ def finish(report, settings):
         decision.why = 'surface_distance'
     report['verdict'] = decision.record()
     report['verdict']['class'] = ('A' if decision.bound_valid else
-                                  {'STRICT': 'B', 'OVER': 'C', 'LOCAL': 'B', 'UNKNOWN': 'C'}[decision.level])
+                                  {'STRICT': 'M', 'OVER': 'C', 'LOCAL': 'B', 'UNKNOWN': 'C'}[decision.level])
     report['verdict']['evidence'] = ('bound' if decision.bound_valid else 'local_exception'
                                      if decision.level == 'LOCAL' else 'measured' if peak is not None else 'unavailable')
     report['verdict']['reference'] = 'source_exterior_and_checked_stages'

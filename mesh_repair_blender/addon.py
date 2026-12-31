@@ -1053,11 +1053,13 @@ def _outcome(layout, context, runtime, width, job):
     verdict = job["verdict"]
     grade = verdict.get("class", "C")
     peak = verdict.get("max_mm")
-    _metric(box, "Класс " + grade, {"A": "Доказано", "B": ("Локально" if verdict.get("level") == "LOCAL" else "Измерено"),
+    _metric(box, "Класс " + grade, {"A": "Доказано", "M": "Измерено", "B": "Локально",
                                     "C": "С оговоркой"}.get(grade, ""))
     _metric(box, "Допуск", _mm(job["quality_mm"]))
     if peak is not None:
         _metric(box, "Отклонение", _mm(peak))
+    if grade == "B" and peak is not None:
+        _metric(box, "Локально выше", f"{100*(peak/job['quality_mm']-1):.1f} %".replace(".", ","))
     if job.get("fragments"):
         _metric(box, "Склеено фрагментов", job["fragments"]["components"])
     if job["requires_confirmation"]:

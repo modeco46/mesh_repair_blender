@@ -100,3 +100,18 @@ def test_thin_wall_never_receives_general_local_exception():
                     directions={'sample': {'affected_area_fraction': .00001}})
     for kind, allowed in [('plane', False), ('thin_wall', False), ('curve', True)]:
         assert Policy(.01, defect_types=frozenset({kind})).judge(.0108, allowance=evidence).accepted == allowed
+
+
+def test_boolean_slivers_are_checked_independently_and_detached_detail_survives():
+    from mesh_repair_blender.core.surface_recovery import _solid_components
+    mesh = mm.makeCube(mm.Vector3f.diagonal(1.), mm.Vector3f())
+    for z in (.4, 1.0002, 2.):
+        mesh.addMesh(mm.makeCube(mm.Vector3f(.008, .008, .00001), mm.Vector3f(.25, .25, z)))
+    report = {}
+    with work.collecting(report):
+        result = _solid_components(mesh, mm, engine.Settings(.002, remove_small_shells=True))
+    layer = report['boolean_layers'][0]
+    assert layer['interior_faces'] == 12 and layer['near_faces'] == 12
+    assert layer['proof']['verified'] and layer['retained_faces'] == 12
+    assert engine.diagnostics(result, mm)['components'] == 2
+    assert result.computeBoundingBox().max.z > 2.

@@ -67,3 +67,41 @@ jobs:
           name: mesh-repair-blender-windows-x64
           path: dist/*.zip
           retention-days: 30
+
+
+  preview:
+    # Only a deliberate release-branch push may publish the tested ZIP.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && contains(github.event.head_commit.message, '[publish-preview]')
+    needs: package
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mesh-repair-blender-windows-x64
+          path: dist
+      - name: Publish the checked Windows build as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^release/(\d+\.\d+\.\d+)$') { throw 'Invalid release version' }
+          $version = $Matches[1]
+          $tag = "preview-$version"
+          $zip = "dist/mesh-repair-blender-$version-windows-x64.zip"
+          if (-not (Test-Path $zip -PathType Leaf)) { throw 'Version mismatch' }
+          gh release create $tag $zip --target $env:GITHUB_SHA --prerelease --latest=false --title "Mesh Repair $version" --notes-file RELEASE_NOTES.md
+          if ($LASTEXITCODE -ne 0) { throw 'Preview publication failed' }
+      - name: Verify the public download without authentication
+        run: |
+          $version = $env:GITHUB_REF_NAME.Split('/')[1]
+          $name = "mesh-repair-blender-$version-windows-x64.zip"
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/preview-$version/$name"
+          curl.exe -q -fsSL --retry 4 --retry-all-errors --max-time 180 -o public.zip $url
+          if ($LASTEXITCODE -ne 0) { throw 'Public download failed' }
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash
+          if ($hash -ne (Get-FileHash public.zip -Algorithm SHA256).Hash) { throw 'ZIP checksum mismatch' }
+          Write-Host "Verified $name SHA256 $hash"
